@@ -11,11 +11,13 @@ import * as feed from './feed';
 import * as files from './files';
 import * as members from './members';
 import type { Clock, Ports, Socket } from './ports';
+import * as rooms from './rooms';
 import {
   ERROR,
   FORBIDDEN,
   FRAME,
   HEARTBEAT_FRAME,
+  MAX_MESSAGE_BYTES,
   OP,
   ROLE,
   VERB,
@@ -25,6 +27,9 @@ import {
   parseClientFrame,
   parseCommit,
   parseRead,
+  parseRoomInfo,
+  parseRoomRead,
+  parseRoomSend,
   parseSetRole,
   parseSingle,
   parseUnshare,
@@ -101,6 +106,20 @@ export class SpaceCore {
         members.softDelete(store);
         feed.revokeAll(this.ports);
         return ok({ seq });
+      }
+      // Any member, readers included: a comment is not a file (MAILBOXES_SPEC R-MB-21).
+      case VERB.roomInfo: {
+        const q = parseRoomInfo(body);
+        return q ? rooms.info(store, claims.uid, q) : fail(ERROR.invalid);
+      }
+      case VERB.roomSend: {
+        const q = parseRoomSend(body);
+        if (q === ERROR.tooLarge) return fail(ERROR.tooLarge, { limitBytes: MAX_MESSAGE_BYTES });
+        return q ? rooms.send(store, claims.uid, q, this.clock.now()) : fail(ERROR.invalid);
+      }
+      case VERB.roomRead: {
+        const q = parseRoomRead(body);
+        return q ? rooms.read(store, claims.uid, q) : fail(ERROR.invalid);
       }
     }
   }

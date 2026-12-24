@@ -59,6 +59,18 @@ export function read(store: Store, path: string): { data: string; rev: number } 
   return store.exec<{ data: string; rev: number }>('SELECT data, rev FROM files WHERE path = ?', path).toArray()[0] ?? null;
 }
 
+/** Whether a document is there: a file at `path`, or anything below it. `/` is the space itself. */
+export function exists(store: Store, path: string): boolean {
+  const [from, to] = below(path);
+  return store.exec('SELECT 1 AS x FROM files WHERE path = ? OR (path > ? AND path < ?) LIMIT 1', path, from, to).toArray().length > 0;
+}
+
+/**
+ * The open range of the paths below `path`. `0` is the character after `/`, so `/a/b` covers
+ * `/a/b/c` and not `/a/bc`.
+ */
+export const below = (path: string): [string, string] => (path === '/' ? ['/', '0'] : [`${path}/`, `${path}0`]);
+
 export interface LoggedDelta {
   seq: number;
   changes: DeltaChange[];
