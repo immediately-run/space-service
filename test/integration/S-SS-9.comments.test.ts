@@ -207,6 +207,7 @@ it('S-SS-9: a long room is read in pages, by count and by size, without a gap', 
   const big = 'x'.repeat(MAX_MESSAGE_BYTES - 11); // {"body":"…"}
   await withCore(spaceId, (core) => {
     const claims = { uid: 'user:w', exp: core.clock.now() + 60_000 };
+    core.limits = { ...core.limits, senderRate: 1000 };
     for (let i = 2; i <= ROOM_READ_LIMIT + 5; i++) core.request('roomSend', claims, { subject: DOC, retryKey: `k${i}`, body: i < 100 ? big : `m${i}` });
   });
   const pages: number[][] = [];
