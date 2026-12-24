@@ -1,7 +1,7 @@
 // spaceClient.ts — the verbs of the wire contract (STORE_PORTABILITY_SPEC §5.5.3) over HTTP, for
 // one space and one token holder. Runtime-neutral: it uses `fetch`.
 import { feedPath, verbPath } from '../core/http';
-import { ERROR, OP, VERB, type ErrorCode, type Mark, type Role, type RoomLimits, type RoomMessage, type Verb, type Who } from '../core/protocol';
+import { ERROR, OP, VERB, type ErrorCode, type Mark, type Move, type Role, type RoomLimits, type RoomMessage, type Verb, type Who } from '../core/protocol';
 
 /** What an error may carry besides its code; each code's own fields are in protocol.ts. */
 export interface ErrorDetail {
@@ -72,7 +72,11 @@ export class SpaceClient {
   put = (path: string, data: unknown, o: WriteOptions = {}) => this.call<{ seq: number; rev: number }>(VERB.put, { path, data, ...o });
   delete = (path: string, o: WriteOptions = {}) => this.call<{ seq: number }>(VERB.delete, { path, ...o });
   /** Every change or none, as one delta: a rename is `[delete old, put new]`. */
-  commit = (changes: CommitChange[], o: { opId?: string } = {}) => this.call<{ seq: number }>(VERB.commit, { changes, ...o });
+  /**
+   * `moves` says which documents or folders moved, so that their comments follow. `unmoved` lists
+   * the documents whose comments did not; some never will, so do not send a move in a loop.
+   */
+  commit = (changes: CommitChange[], o: { opId?: string; moves?: Move[] } = {}) => this.call<{ seq: number; unmoved?: Move[] }>(VERB.commit, { changes, ...o });
   read = (path: string) => this.call<{ data: unknown; rev: number }>(VERB.read, { path });
   members = () => this.call<{ members: { uid: string; role: Role }[]; everShared: boolean }>(VERB.members);
   setRole = (uid: string, role: Role) => this.call<{ seq: number }>(VERB.setRole, { uid, role });

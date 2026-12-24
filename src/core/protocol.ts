@@ -9,6 +9,8 @@
 export const MAX_FILE_SIZE = 1_000_000;
 /** The most changes one atomic commit may carry (R-STORE-4's declared bound). */
 export const COMMIT_BOUND = 500;
+/** How many moves one commit may name. */
+export const MOVES_BOUND = 50;
 /** How many commits of the change log are kept for resume; older `sinceSeq` gets a snapshot. */
 export const FEED_RETENTION = 256;
 export const MAX_PATH_BYTES = 1024;
@@ -186,6 +188,8 @@ function parseChange(x: unknown, op: Op): Change | null {
 export interface Changeset {
   changes: Change[];
   opId: string | undefined;
+  /** Documents that moved, for their comments to follow (MAILBOXES_SPEC R-MB-41). */
+  moves?: Move[];
 }
 
 /** `put` and `delete` bodies: `{ path, data?, basedOn?, opId? }`. */
@@ -198,20 +202,52 @@ export function parseSingle(body: unknown, op: Op): Changeset | null {
 
 /** A `commit` body: `{ changes: [{ op, path, data?, basedOn? }], opId? }`, each path once. */
 export function parseCommit(body: unknown): Changeset | typeof ERROR.boundExceeded | null {
-  if (!isObject(body) || !Array.isArray(body.changes) || body.changes.length === 0) return null;
-  if (body.changes.length > COMMIT_BOUND) return ERROR.boundExceeded;
+  if (!isObject(body)) return null;
+  const moves = body.moves === undefined ? undefined : parseMoves(body.moves);
+  if (moves === null || moves === ERROR.boundExceeded) return moves;
+  // A commit may carry only moves, to finish one that stopped halfway; it may not carry nothing.
+  const raws = body.changes === undefined && moves?.length ? [] : body.changes;
+  if (!Array.isArray(raws) || (raws.length === 0 && !moves?.length)) return null;
+  if (raws.length > COMMIT_BOUND) return ERROR.boundExceeded;
   const opId = opIdOf(body);
   if (opId === null) return null;
   const seen = new Set<string>();
   const changes: Change[] = [];
-  for (const raw of body.changes) {
+  for (const raw of raws) {
     if (!isObject(raw) || (raw.op !== OP.put && raw.op !== OP.delete)) return null;
     const change = parseChange(raw, raw.op);
     if (!change || seen.has(change.path)) return null;
     seen.add(change.path);
     changes.push(change);
   }
-  return { changes, opId };
+  return { changes, opId, ...(moves ? { moves } : {}) };
+}
+
+/** A document, or a folder with all in it, that is at `to` and was at `from`. */
+export interface Move {
+  from: string;
+  to: string;
+}
+
+/**
+ * The moves of one commit. No path in the list may equal, contain or lie below another, so what a
+ * list does never depends on its order.
+ */
+function parseMoves(raw: unknown): Move[] | typeof ERROR.boundExceeded | null {
+  if (!Array.isArray(raw)) return null;
+  if (raw.length > MOVES_BOUND) return ERROR.boundExceeded;
+  const moves: Move[] = [];
+  const paths: string[] = [];
+  for (const m of raw) {
+    if (!isObject(m)) return null;
+    for (const path of [m.from, m.to]) {
+      if (!isDocumentPath(path) || path === '/') return null;
+      if (paths.some((p) => p === path || p.startsWith(`${path}/`) || path.startsWith(`${p}/`))) return null;
+      paths.push(path);
+    }
+    moves.push({ from: m.from as string, to: m.to as string });
+  }
+  return moves;
 }
 
 export function parseRead(body: unknown): { path: string } | null {
