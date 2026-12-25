@@ -37,6 +37,7 @@ import {
   parseSingle,
   parseUnshare,
   type Changeset,
+  type Move,
   type Reply,
   type RoomLimits,
   type Verb,
@@ -145,10 +146,17 @@ export class SpaceCore {
   }
 
   private write(set: Changeset, single: boolean): Reply {
-    const result = files.commit(this.ports.store, set.changes, set.opId, this.clock.now());
+    const { store } = this.ports;
+    let unmoved: Move[] | undefined;
+    const result = store.transaction(() => {
+      const committed = files.commit(store, set.changes, set.opId, this.clock.now());
+      // A stale commit changes nothing, comments included.
+      if (set.moves && !('conflict' in committed)) unmoved = rooms.follow(store, set.moves);
+      return committed;
+    });
     if ('conflict' in result) return fail(ERROR.conflict, { paths: result.conflict });
     if (result.changes.length) feed.broadcast(this.ports, result.seq, result.changes, set.opId);
-    return ok(single ? { seq: result.seq, rev: result.seq } : { seq: result.seq });
+    return ok(single ? { seq: result.seq, rev: result.seq } : { seq: result.seq, ...(unmoved ? { unmoved } : {}) });
   }
 
   // ── The feed ────────────────────────────────────────────────────────────────────────────

@@ -75,7 +75,7 @@ It is never the identity provider's ID token.
 | `create` | — | `{ seq: 0 }` | any token holder; becomes the anchor owner |
 | `put` | `{ path, data, basedOn?, opId? }` | `{ seq, rev }` | owner, writer |
 | `delete` | `{ path, basedOn?, opId? }` | `{ seq }` | owner, writer |
-| `commit` | `{ changes: [{ op: 'put' \| 'delete', path, data?, basedOn? }], opId? }` | `{ seq }` | owner, writer |
+| `commit` | `{ changes: [{ op: 'put' \| 'delete', path, data?, basedOn? }], opId?, moves? }` | `{ seq, unmoved? }` | owner, writer |
 | `read` | `{ path }` | `{ data, rev }` | any member |
 | `members` | — | `{ members: [{ uid, role }], everShared }` | any member |
 | `setRole` | `{ uid, role }` | `{ seq }` | owner |
@@ -93,7 +93,7 @@ It is never the identity provider's ID token.
 - `basedOn` makes a write conditional on the path's current `rev` (`0`: the path holds no file).
   Without it the write is unconditional, last writer wins.
 - A `commit` applies every change or none, bounded at `COMMIT_BOUND` (500) changes, each path at
-  most once. A rename is `commit [delete old, put new]`.
+  most once. A rename is `commit [delete old, put new]`, with `moves` for the comments to follow.
 - Every committed changeset takes exactly one `seq`. A file's `rev` is the `seq` of the commit
   that wrote it, so a `rev` is never reused on a path, even across a delete. Treat it as opaque.
 - `setRole` grants a role or changes one. Granting `writer` or `owner` to anyone but the anchor
@@ -105,7 +105,7 @@ Errors are `{ error }` with a status:
 |---|---|---|
 | `forbidden` | 403 | anything ungranted — bad token, no membership, deleted space, absent space — always the identical body |
 | `conflict` | 409 | a `basedOn` was stale and `paths` names them, or a `retryKey` was used for other content; nothing was written |
-| `boundExceeded` | 413 | a commit over `COMMIT_BOUND`; nothing was written |
+| `boundExceeded` | 413 | a commit over `COMMIT_BOUND` or `MOVES_BOUND`; nothing was written |
 | `invalid` | 400 | a granted caller sent a malformed request |
 | `notFound` | 404 | a granted caller read a path that holds no file, or commented first on a document that is not there |
 | `notShared` | 409 | a comment in a space nobody else can read |
@@ -143,6 +143,13 @@ first comment creates. Every member reads it and writes to it, readers included.
   `re` is the mark, so a reader who is already past it learns of it. Removing twice succeeds and
   announces once. With a `retryKey` only the caller's own message under exactly that key goes,
   whatever other rights the caller has: the host sends one for an app.
+- **Comments stay at a path until a commit says the document moved** (IR-198), because many a save is a
+  delete and a create. `moves` is up to `MOVES_BOUND` (50) pairs `{ from, to }`, each a document or a
+  folder; a commit may carry nothing else, and then takes no `seq` and sends no delta. The comments of
+  every document at or below `from` follow if it is gone there and is at the new path. The reply lists
+  the others in `unmoved`; some of those never move, so a caller must not repeat a move in a loop.
+  A pair whose paths are not in the form of a `subject` refuses the commit, so leave out a file that is
+  stored under any other path; it has no comments. Comments already at the new path are archived: kept and readable by room id, but off the path.
 - **Limits** are `ROOM_LIMITS` (IR-197). They refuse a new message and nothing else: retries, reading,
   removals, membership changes and files go on in a full space. The counts are rows kept in the
   transaction that stores or removes. Removed messages stop counting, except toward `senderTotal`;
@@ -207,8 +214,9 @@ are signed by a real signer with a key made for the run.
 | S-SS-8 | `S-SS-8.echo.test.ts` | A delta carries its writer's `opId`, live and replayed. |
 | S-SS-9 | `S-SS-9.comments.test.ts` | Concurrent comments take contiguous positions in one room. A retry gets the first receipt; other content is a `conflict`. A mark whose id does not match is `gone`. A later member reads the whole history; a removed one gets the `forbidden` of a space that never was. |
 | S-SS-10 | `S-SS-10.moderation.test.ts` | A removal leaves no text in any table and reaches readers who are past it. Only the sender with the right key, or the anchor owner, removes. One member at a limit stops nobody else; a full space still allows everything but new comments. Only the anchor owner sets who may comment. |
+| S-SS-11 | `S-SS-11.moves.test.ts` | Comments survive a save that deletes and creates. They follow a declared move of a document or a folder, in one commit or several; one that stops halfway loses none and can be finished. Arriving where there are comments archives those. A stale commit moves nothing. |
 
-Unit tests: `protocol.test.ts` (both hosts), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
+Unit tests: `protocol.test.ts` (both hosts), `client.test.ts` (the client's comment calls and what it passes on from an error), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
 echo), `queue.test.ts` (per-space queues), `hosts.test.ts` (no scenario runs on one host only),
 and the drill's: `report.test.ts` (the scenario run against the local host with 200 writes, then
 summarized), `mint.test.ts`, `stagingUrl.test.ts`, `costProbe.test.ts`; and `localHost.test.ts` (an absent space is indistinguishable on the feed,

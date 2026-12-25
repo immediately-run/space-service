@@ -23,6 +23,7 @@ import {
   type Content,
   type Kind,
   type Mark,
+  type Move,
   type Reply,
   type Role,
   type RoomInfoQuery,
@@ -36,7 +37,8 @@ import {
 
 interface RoomRow {
   id: string;
-  subject: string;
+  /** Null only for a room that is about no document; there are none yet. */
+  subject: string | null;
   head: number;
   archived: number;
   messages: number;
@@ -238,6 +240,35 @@ export function remove(store: Store, uid: string, q: RoomRemoval, now: number): 
     append(store, room.id, { sender: uid, ts: now, retryKey: null, kind: KIND.removed, content: { body: 'Message removed', loci: [], re: markOf(m) } });
     return ok();
   });
+}
+
+// ── Moving (R-MB-41) ────────────────────────────────────────────────────────────────────────
+
+/**
+ * Let comments follow documents that moved: each room at or below a `from` whose document is gone
+ * there and is at the new path. Answers the documents whose comments stayed. Called in the
+ * commit's transaction, after its file changes; it reads files and changes none.
+ */
+export function follow(store: Store, moves: Move[]): Move[] {
+  const unmoved: Move[] = [];
+  for (const { from, to } of moves) {
+    const [low, high] = files.below(from);
+    // Two searches of the index: as one condition with OR, SQLite reads every room for each move.
+    const live = `${ROOM} WHERE is_comments = 1 AND archived = 0`;
+    const rooms = store.exec<RoomRow & { subject: string }>(`${live} AND subject = ? UNION ALL ${live} AND subject > ? AND subject < ? ORDER BY subject`, from, low, high).toArray();
+    for (const room of rooms) {
+      const target = to + room.subject.slice(from.length);
+      if (files.exists(store, room.subject) || !files.exists(store, target)) {
+        unmoved.push({ from: room.subject, to: target });
+        continue;
+      }
+      // Comments already there are kept and put away: two rooms cannot become one, because a
+      // message's position never changes.
+      store.exec('UPDATE rooms SET archived = 1 WHERE subject = ? AND is_comments = 1 AND archived = 0', target).toArray();
+      store.exec('UPDATE rooms SET subject = ? WHERE id = ?', target, room.id).toArray();
+    }
+  }
+  return unmoved;
 }
 
 // ── Who may comment (R-MB-39) ───────────────────────────────────────────────────────────────
