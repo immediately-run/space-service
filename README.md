@@ -104,7 +104,7 @@ Errors are `{ error }` with a status:
 | `error` | Status | Meaning |
 |---|---|---|
 | `forbidden` | 403 | anything ungranted — bad token, no membership, deleted space, absent space — always the identical body |
-| `conflict` | 409 | a `basedOn` was stale; `paths` names them; nothing was written |
+| `conflict` | 409 | a `basedOn` was stale and `paths` names them, or a `retryKey` was used for other content; nothing was written |
 | `boundExceeded` | 413 | a commit over `COMMIT_BOUND`; nothing was written |
 | `invalid` | 400 | a granted caller sent a malformed request |
 | `notFound` | 404 | a granted caller read a path that holds no file, or commented first on a document that is not there |
@@ -134,6 +134,8 @@ first comment creates. Every member reads it and writes to it, readers included.
   them: keeping two apps of one person apart is the host's part of the key.
 - **Content is compared in a canonical form with a number** (`PAYLOAD_FORMS`). A stored message is
   compared in the form it was stored in, so a form is never edited once merged.
+- **A field that `roomSend` does not know is `invalid`.** Dropping it would lose what a newer caller
+  sent, behind a receipt that says it is stored.
 - **`unreadHead`** is the last message that can make the room unread for the caller: not their own,
   not a removed one, not one of the service's.
 - `retryKey` comes back only on the caller's own messages.

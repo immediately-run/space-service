@@ -72,10 +72,16 @@ it('S-SS-9: a retry gets the first receipt, however late and whatever became of 
 });
 
 it('S-SS-9: a message stored in an older form is still compared in that form (G-MB-2)', async () => {
-  const { spaceId, r, send } = await commented();
+  const { spaceId, r, send, read } = await commented();
   // A second form, as a later version would add one, with new messages still written in the first.
   const next = PAYLOAD_FORM + 1;
-  PAYLOAD_FORMS[next] = ({ body, loci }) => JSON.stringify([body, loci]);
+  PAYLOAD_FORMS[next] = {
+    write: ({ body, loci }) => JSON.stringify([body, loci]),
+    read(payload) {
+      const [body, loci] = JSON.parse(payload) as [string, string[]];
+      return { body, loci, re: null };
+    },
+  };
   try {
     const first = await send(r, 'k', 'hello', { loci: ['object:a'] });
     await send(r, 'other', 'hello');
@@ -83,12 +89,15 @@ it('S-SS-9: a message stored in an older form is still compared in that form (G-
       const s = core.store;
       const row = s.exec<{ room_id: string; ts: number }>('SELECT room_id, ts FROM room_messages WHERE position = 1').one();
       const head = s.exec<{ head: number }>('SELECT head FROM rooms').one().head;
-      s.exec("INSERT INTO room_messages (room_id, position, id, sender, ts, retry_key, kind, form, payload) VALUES (?, ?, 'm', 'user:r', ?, 'in-the-other-form', 'message', ?, ?)", row.room_id, head + 1, row.ts, next, PAYLOAD_FORMS[next]({ body: 'hello', loci: ['object:a'], re: null })).toArray();
+      s.exec("INSERT INTO room_messages (room_id, position, id, sender, ts, retry_key, kind, form, payload) VALUES (?, ?, 'm', 'user:r', ?, 'in-the-other-form', 'message', ?, ?)", row.room_id, head + 1, row.ts, next, '["hello",["object:a"]]').toArray();
       s.exec('UPDATE rooms SET head = ?', head + 1).toArray();
     });
     expect((await send(r, 'in-the-other-form', 'hello', { loci: ['object:a'] })).body.mark).toEqual({ position: 3, id: 'm' });
     expect((await send(r, 'in-the-other-form', 'hello')).status).toBe(409);
     expect((await send(r, 'k', 'hello', { loci: ['object:a'] })).text).toBe(first.text);
+    // Both forms read back as the same message.
+    const shown = (await read(r)).messages.map(({ body, loci }) => ({ body, loci }));
+    expect(shown[2]).toEqual(shown[0]);
   } finally {
     delete PAYLOAD_FORMS[next];
   }
@@ -113,10 +122,14 @@ it('S-SS-9: a mark whose id does not match is gone, in every place that takes on
     expect([answer.status, answer.body]).toEqual([410, { error: 'gone', first, last }]);
   }
   expect((await api(spaceId, owner, 'roomInfo', { subject: DOC, checkMark: first })).body).toMatchObject({ markOk: true, room: { id: roomId, first, last } });
+  // A mark of another room is no mark here.
+  await api(spaceId, owner, 'put', { path: '/second', data: 1 });
+  const elsewhere = (await api(spaceId, r, 'roomSend', { subject: '/second', retryKey: 'e', body: 'x' })).body.mark;
+  expect((await send(owner, 'c', 'three', { re: elsewhere })).status).toBe(410);
   // On a document without comments there is nothing to answer, and no mark to offer instead.
   await api(spaceId, owner, 'put', { path: '/other', data: 1 });
   expect((await api(spaceId, owner, 'roomSend', { subject: '/other', retryKey: 'd', body: 'x', re: first })).body).toEqual({ error: 'gone' });
-  expect(await count(spaceId, 'rooms')).toBe(1);
+  expect(await count(spaceId, 'rooms')).toBe(2);
 });
 
 it('S-SS-9: a later member reads the whole history; everyone else gets the forbidden of a space that never was (G-MB-26)', async () => {
@@ -180,6 +193,30 @@ it('S-SS-9: a first comment needs a shared space and a document, and otherwise s
   for (const document of ['/a/b/c', '/a/b', '/a', '/']) expect((await send(r, document)).status, document).toBe(200);
   expect(await count(spaceId, 'rooms')).toBe(4);
   expect((await api(spaceId, r, 'roomInfo', { subject: '/x' })).body).toEqual({ room: null });
+});
+
+it('S-SS-9: a retry is answered when the space is no longer shared, and a new comment is not', async () => {
+  // Shared with a reader only, so the latch is not set and the space can stop being shared.
+  const { spaceId, owner } = await newSpace('r');
+  await api(spaceId, owner, 'put', { path: DOC, data: 1 });
+  await api(spaceId, owner, 'setRole', { uid: 'user:r', role: 'reader' });
+  const send = (retryKey: string) => api(spaceId, owner, 'roomSend', { subject: DOC, retryKey, body: 'one' });
+  const sent = await send('a');
+  await api(spaceId, owner, 'unshare', { uid: 'user:r' });
+  expect((await send('b')).body).toEqual({ error: 'notShared' });
+  expect((await send('a')).text).toBe(sent.text);
+});
+
+it('S-SS-9: a comment that fails halfway leaves nothing behind', async () => {
+  const { spaceId, r, send } = await commented();
+  // The message is stored, and then its room cannot be updated.
+  await withCore(spaceId, (core) => {
+    core.store.script("CREATE TRIGGER broken BEFORE UPDATE OF head ON rooms BEGIN SELECT RAISE(ABORT, 'broken'); END");
+    expect(() => core.request('roomSend', { uid: 'user:r', exp: core.clock.now() + 60_000 }, { subject: DOC, retryKey: 'a', body: 'one' })).toThrow('broken');
+  });
+  expect([await count(spaceId, 'rooms'), await count(spaceId, 'room_messages')]).toEqual([0, 0]);
+  await withCore(spaceId, (core) => core.store.script('DROP TRIGGER broken'));
+  expect((await send(r, 'a', 'one')).body.mark.position).toBe(1);
 });
 
 it('S-SS-9: what is unread leaves out one’s own messages, and only the sender sees a retry key', async () => {
@@ -260,6 +297,8 @@ it('S-SS-9: malformed requests are refused, and one message’s size is bounded'
     // What a message is, is the service's to say.
     { ...good, kind: 'message' },
     { ...good, kind: 'removed' },
+    // A field from a later version is refused, not dropped behind a receipt.
+    { ...good, data: { assign: 'user:w' } },
   ];
   for (const body of bad) expect((await api(spaceId, r, 'roomSend', body)).body, JSON.stringify(body).slice(0, 90)).toEqual({ error: 'invalid' });
   for (const body of [{}, { subject: 'x' }, { subject: DOC, checkMark: 1 }]) expect((await api(spaceId, r, 'roomInfo', body)).status).toBe(400);
@@ -275,6 +314,7 @@ it('S-SS-9: the schema refuses what the core must never do to a message', async 
   const { spaceId, r, send } = await commented();
   await send(r, 'a', 'one');
   await send(r, 'b', 'two');
+  const { mark, roomId } = (await send(r, 'b2', 'three')).body;
   const raw = (sql: string) =>
     withCore(spaceId, (core) => {
       try {
@@ -286,14 +326,24 @@ it('S-SS-9: the schema refuses what the core must never do to a message', async 
     });
   const insert = (position: number, sender: string, key: string) =>
     `INSERT INTO room_messages (room_id, position, id, sender, ts, retry_key, kind, form, payload) SELECT id, ${position}, 'x', '${sender}', 1, '${key}', 'message', 1, '{}' FROM rooms`;
-  expect(await raw(insert(4, 'user:r', 'c'))).toMatch(/next position/);
+  expect(await raw(insert(5, 'user:r', 'c'))).toMatch(/next position/);
   expect(await raw(insert(2, 'user:r', 'c'))).toMatch(/next position/);
-  expect(await raw(insert(3, 'user:r', 'a'))).toMatch(/unique/i);
-  expect(await raw('UPDATE rooms SET head = 0')).toMatch(/head never decreases/);
+  expect(await raw(insert(4, 'user:r', 'a'))).toMatch(/used once/);
+  expect(await raw(insert(4, 'user:r', 'a').replace('INSERT', 'INSERT OR REPLACE'))).toMatch(/used once/);
+  for (const head of ['0', 'head - 1', 'head + 1', 'head + 7']) expect(await raw(`UPDATE rooms SET head = ${head}`), head).toMatch(/just stored/);
+  for (const change of ["id = 'x'", 'is_comments = 0', "created_by = 'user:w'"]) expect(await raw(`UPDATE rooms SET ${change}`), change).toMatch(/a room keeps/);
   for (const change of ["id = 'x'", "sender = 'user:w'", 'ts = 1', "retry_key = 'z'", 'position = 7', 'form = 2']) expect(await raw(`UPDATE room_messages SET ${change} WHERE position = 1`), change).toMatch(/never changes/);
   expect(await raw("UPDATE room_messages SET payload = '{}' WHERE position = 1")).toMatch(/only erased/);
   expect(await raw('DELETE FROM room_messages')).toMatch(/never deleted/);
   expect(await raw("INSERT INTO rooms (id, subject, is_comments, created_by) VALUES ('second', '/boards/plan', 1, 'user:w')")).toMatch(/unique/i);
   // A uid cannot pass for the whole space.
   expect(await raw("INSERT INTO room_grants (room_id, grantee, mode) SELECT id, 'user:w', 'rw' FROM rooms")).toMatch(/constraint/i);
+  expect(await raw("INSERT INTO rooms (id, is_comments, created_by) VALUES ('nowhere', 1, 'user:w')")).toMatch(/constraint/i);
+  // Archived, a room takes no more messages, and can still be read.
+  expect(await raw('UPDATE rooms SET archived = 1')).toBe('written');
+  expect(await raw(insert(4, 'user:r', 'c'))).toMatch(/read-only/);
+  expect((await api(spaceId, r, 'roomRead', { roomId, at: mark })).body.messages).toHaveLength(1);
+  // A room without a grant is no room to a member, whoever they are.
+  expect(await raw('DELETE FROM room_grants')).toBe('written');
+  expect((await api(spaceId, r, 'roomRead', { roomId, at: mark })).status).toBe(403);
 });

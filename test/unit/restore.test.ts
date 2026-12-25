@@ -51,6 +51,12 @@ it('a mark from before a restore is gone, after one restore and after a second f
       // What the copy held is as it was.
       expect((await verb('roomRead', { roomId: kept.roomId, after: kept.mark })).messages).toHaveLength(1);
       lost.push(now);
+      // The key of a message the restore lost is free again, and gives a new mark: an id made from
+      // the key, the position or the text would repeat here.
+      restore();
+      const again = (await send(`after the ${life} restore`)).mark as Mark;
+      expect(again.position).toBe(now.position);
+      expect(again.id).not.toBe(now.id);
     }
   } finally {
     host.stop();

@@ -5,6 +5,8 @@ import {
   FRAME,
   MAX_FILE_SIZE,
   MAX_PATH_BYTES,
+  PAYLOAD_FORM,
+  PAYLOAD_FORMS,
   accessFrame,
   deltaFrame,
   helloFrame,
@@ -14,6 +16,7 @@ import {
   parseSetRole,
   parseSingle,
   snapshotFrame,
+  type Content,
 } from '../../src/core/protocol';
 import { route } from '../../src/core/http';
 
@@ -21,6 +24,23 @@ it('parses a put, keeping the record as JSON text', () => {
   expect(parseSingle({ path: '/a', data: { k: [1, 'é'] }, basedOn: 3, opId: 'x' }, 'put')).toEqual({ changes: [{ op: 'put', path: '/a', data: '{"k":[1,"é"]}', basedOn: 3 }], opId: 'x' });
   expect(parseSingle({ path: '/a', data: null }, 'put')).toEqual({ changes: [{ op: 'put', path: '/a', data: 'null' }], opId: undefined });
   expect(parseSingle({ path: '/a' }, 'delete')).toEqual({ changes: [{ op: 'delete', path: '/a' }], opId: undefined });
+});
+
+it('writes a comment’s content as exactly these bytes, for ever', () => {
+  // Stored messages hold these bytes, and retries are compared with them. If this test fails, do
+  // not change it: add a form with the next number.
+  const re = { position: 7, id: 'b0' };
+  const golden: [Content, string][] = [
+    [{ body: 'hi', loci: [], re: null }, '{"body":"hi"}'],
+    [{ body: 'hi', loci: ['object:b', 'object:a'], re: null }, '{"body":"hi","loci":["object:b","object:a"]}'],
+    [{ body: 'hi', loci: [], re }, '{"body":"hi","re":{"id":"b0","position":7}}'],
+    [{ body: 'é😀 "\\/\0\n\u2028', loci: ['ü'], re }, '{"body":"é😀 \\"\\\\/\\u0000\\n\u2028","loci":["ü"],"re":{"id":"b0","position":7}}'],
+  ];
+  for (const [content, bytes] of golden) {
+    expect(PAYLOAD_FORMS[1].write(content)).toBe(bytes);
+    expect(PAYLOAD_FORMS[1].read(bytes)).toEqual(content);
+  }
+  expect(PAYLOAD_FORM).toBe(1);
 });
 
 it('refuses malformed writes', () => {

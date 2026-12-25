@@ -97,7 +97,7 @@ function append(store: Store, roomId: string, m: { sender: string; ts: number; r
       m.retryKey,
       m.kind,
       PAYLOAD_FORM,
-      PAYLOAD_FORMS[PAYLOAD_FORM](m.content),
+      PAYLOAD_FORMS[PAYLOAD_FORM].write(m.content),
     )
     .toArray();
   store.exec('UPDATE rooms SET head = ? WHERE id = ?', position, roomId).toArray();
@@ -190,7 +190,7 @@ export function send(store: Store, uid: string, role: Role, q: RoomSend, limits:
     const before = store.exec<MessageRow>(`${MESSAGE} WHERE sender = ? AND retry_key = ?`, uid, q.retryKey).toArray()[0];
     if (before) {
       // Nothing is compared with a removed message: a conflict would invite posting it again.
-      const same = before.removed || PAYLOAD_FORMS[before.form](q.content) === before.payload;
+      const same = before.removed || PAYLOAD_FORMS[before.form].write(q.content) === before.payload;
       return same ? receipt(before) : fail(ERROR.conflict);
     }
 
@@ -256,8 +256,8 @@ export function info(store: Store, uid: string, q: RoomInfoQuery): Reply {
   const room = commentRoom(store, q.subject);
   if (!room) return ok({ room: null });
   // What can make the room unread for this person: not their own messages, not a removed one, and
-  // not the service's announcements (R-MB-12).
-  const unread = store.exec<Mark>('SELECT position, id FROM room_messages WHERE room_id = ? AND kind = ? AND removed = 0 AND sender <> ? ORDER BY position DESC LIMIT 1', room.id, KIND.message, uid).toArray()[0];
+  // not the service's announcements, which alone have no retry key (R-MB-12).
+  const unread = store.exec<Mark>('SELECT position, id FROM room_messages WHERE room_id = ? AND retry_key IS NOT NULL AND removed = 0 AND sender <> ? ORDER BY position DESC LIMIT 1', room.id, uid).toArray()[0];
   return ok({
     room: { id: room.id, ...ends(store, room.id), unreadHead: unread ? markOf(unread) : null },
     ...(q.checkMark ? { markOk: messageAt(store, room.id, q.checkMark) !== null } : {}),
@@ -265,14 +265,14 @@ export function info(store: Store, uid: string, q: RoomInfoQuery): Reply {
 }
 
 function shown(m: MessageRow, uid: string): RoomMessage {
-  const c = m.payload === null ? null : (JSON.parse(m.payload) as { body: string; loci?: string[]; re?: Mark });
+  const c = m.payload === null ? null : PAYLOAD_FORMS[m.form].read(m.payload);
   return {
     mark: markOf(m),
     sender: m.sender,
     ts: m.ts,
     kind: m.kind,
     body: c?.body ?? '',
-    ...(c?.loci ? { loci: c.loci } : {}),
+    ...(c?.loci.length ? { loci: c.loci } : {}),
     ...(c?.re ? { re: markOf(c.re) } : {}),
     ...(m.removed ? { removed: true as const } : {}),
     ...(m.sender === uid && m.retry_key !== null ? { retryKey: m.retry_key } : {}),
