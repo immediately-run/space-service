@@ -20,6 +20,7 @@ import {
   MAX_MESSAGE_BYTES,
   OP,
   ROLE,
+  ROOM_LIMITS,
   VERB,
   canWrite,
   fail,
@@ -29,18 +30,23 @@ import {
   parseRead,
   parseRoomInfo,
   parseRoomRead,
+  parseRoomRemove,
   parseRoomSend,
+  parseSetCommentPolicy,
   parseSetRole,
   parseSingle,
   parseUnshare,
   type Changeset,
   type Reply,
+  type RoomLimits,
   type Verb,
 } from './protocol';
 
 export class SpaceCore {
   /** The core's clock. A test replaces it; nothing else in the core reads time. */
   clock: Clock;
+  /** What comments may take up. A test lowers it; nothing else sets it. */
+  limits: RoomLimits = ROOM_LIMITS;
   private readonly ports: Ports;
 
   constructor(ports: Omit<Ports, 'clock'> & { clock: Clock }) {
@@ -115,11 +121,25 @@ export class SpaceCore {
       case VERB.roomSend: {
         const q = parseRoomSend(body);
         if (q === ERROR.tooLarge) return fail(ERROR.tooLarge, { limitBytes: MAX_MESSAGE_BYTES });
-        return q ? rooms.send(store, claims.uid, q, this.clock.now()) : fail(ERROR.invalid);
+        return q ? rooms.send(store, claims.uid, role, q, this.limits, this.clock.now()) : fail(ERROR.invalid);
       }
       case VERB.roomRead: {
         const q = parseRoomRead(body);
         return q ? rooms.read(store, claims.uid, q) : fail(ERROR.invalid);
+      }
+      case VERB.roomRemove: {
+        const q = parseRoomRemove(body);
+        return q ? rooms.remove(store, claims.uid, q, this.clock.now()) : fail(ERROR.invalid);
+      }
+      case VERB.commentPolicy:
+        return rooms.policy(store, claims.uid, role);
+      case VERB.setCommentPolicy: {
+        // The anchor owner only; a co-owner is refused like anyone else.
+        if (members.spaceRow(store)!.owner !== claims.uid) return FORBIDDEN;
+        const q = parseSetCommentPolicy(body);
+        if (!q) return fail(ERROR.invalid);
+        rooms.setPolicy(store, q.who);
+        return ok();
       }
     }
   }

@@ -134,13 +134,18 @@ it('S-SS-9: a mark whose id does not match is gone, in every place that takes on
 
 it('S-SS-9: a later member reads the whole history; everyone else gets the forbidden of a space that never was (G-MB-26)', async () => {
   const { spaceId, owner, r, send, read } = await commented();
-  const { roomId } = (await send(r, 'a', 'early')).body;
+  const { roomId, mark } = (await send(r, 'a', 'early')).body;
   const late = await mint('user:late');
   const never = newSpaceId();
   const calls = [
     ['roomInfo', { subject: DOC }],
     ['roomSend', { subject: DOC, retryKey: 'a', body: 'early' }],
     ['roomRead', { roomId }],
+    // Their own message included, for someone who was removed.
+    ['roomRemove', { roomId, mark }],
+    ['roomRemove', { roomId, mark, retryKey: 'a' }],
+    ['commentPolicy', {}],
+    ['setCommentPolicy', { who: 'nobody' }],
   ] as const;
 
   const refused = async (token: string) => {
@@ -244,6 +249,7 @@ it('S-SS-9: a long room is read in pages, by count and by size, without a gap', 
   const big = 'x'.repeat(MAX_MESSAGE_BYTES - 11); // {"body":"…"}
   await withCore(spaceId, (core) => {
     const claims = { uid: 'user:w', exp: core.clock.now() + 60_000 };
+    core.limits = { ...core.limits, senderRate: 1000 };
     for (let i = 2; i <= ROOM_READ_LIMIT + 5; i++) core.request('roomSend', claims, { subject: DOC, retryKey: `k${i}`, body: i < 100 ? big : `m${i}` });
   });
   const pages: number[][] = [];

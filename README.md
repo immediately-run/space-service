@@ -84,6 +84,9 @@ It is never the identity provider's ID token.
 | `roomInfo` | `{ subject, checkMark? }` | `{ room: null }`, or `{ room: { id, first, last, unreadHead }, markOk? }` | any member |
 | `roomSend` | `{ subject, retryKey, body, loci?, re? }` | `{ roomId, mark, removed? }` | any member |
 | `roomRead` | `{ roomId, after? \| at?, limit? }` | `{ messages, more }`, or `{ gone: true, first, last }` | any member |
+| `roomRemove` | `{ roomId, mark, retryKey? }` | `{}` | the sender; without `retryKey`, the anchor owner too |
+| `commentPolicy` | — | `{ who, mayComment, mayManage }` | any member |
+| `setCommentPolicy` | `{ who: 'members' \| 'writers' \| 'nobody' }` | `{}` | the anchor owner; a co-owner is `forbidden` |
 
 - `data` is the file record, any JSON value, opaque to the service; at most `MAX_FILE_SIZE`
   (1,000,000) bytes as JSON.
@@ -106,8 +109,10 @@ Errors are `{ error }` with a status:
 | `invalid` | 400 | a granted caller sent a malformed request |
 | `notFound` | 404 | a granted caller read a path that holds no file, or commented first on a document that is not there |
 | `notShared` | 409 | a comment in a space nobody else can read |
-| `gone` | 410 | a `re` names a mark that no message has any more; `first` and `last` are the marks there are |
+| `gone` | 410 | a `re`, or the mark to remove, names no message any more; `first` and `last` are the marks there are |
 | `tooLarge` | 413 | one message's content is over `MAX_MESSAGE_BYTES`; `limitBytes` says how much fits |
+| `commentsOff` | 403 | the owner does not let this member comment; `who` is the setting |
+| `quotaExceeded` | 429 | a new comment is over the limit named by `limit`; `retryAfter` (seconds) when waiting helps |
 
 Authority is decided before the body is looked at, so a caller without the grant gets `forbidden`
 whether or not the request was well-formed.
@@ -134,6 +139,14 @@ first comment creates. Every member reads it and writes to it, readers included.
 - **`unreadHead`** is the last message that can make the room unread for the caller: not their own,
   not a removed one, not one of the service's.
 - `retryKey` comes back only on the caller's own messages.
+- **A removal erases the content and keeps the place**, and appends a message of kind `removed` whose
+  `re` is the mark, so a reader who is already past it learns of it. Removing twice succeeds and
+  announces once. With a `retryKey` only the caller's own message under exactly that key goes,
+  whatever other rights the caller has: the host sends one for an app.
+- **Limits** are `ROOM_LIMITS` (IR-197). They refuse a new message and nothing else: retries, reading,
+  removals, membership changes and files go on in a full space. The counts are rows kept in the
+  transaction that stores or removes. Removed messages stop counting, except toward `senderTotal`;
+  the service's own messages never count. The rate alone is checked before the retry key.
 
 ### The feed — `GET /v1/spaces/{spaceId}/feed`, a WebSocket per mounted space
 
@@ -193,8 +206,9 @@ are signed by a real signer with a key made for the run.
 | S-SS-7 | `S-SS-7.token.test.ts` | An expired token, a wrong audience, a foreign key, a missing `exp` and a non-member all get the identical `forbidden`. A socket closes at its token's `exp` on the fake clock. |
 | S-SS-8 | `S-SS-8.echo.test.ts` | A delta carries its writer's `opId`, live and replayed. |
 | S-SS-9 | `S-SS-9.comments.test.ts` | Concurrent comments take contiguous positions in one room. A retry gets the first receipt; other content is a `conflict`. A mark whose id does not match is `gone`. A later member reads the whole history; a removed one gets the `forbidden` of a space that never was. |
+| S-SS-10 | `S-SS-10.moderation.test.ts` | A removal leaves no text in any table and reaches readers who are past it. Only the sender with the right key, or the anchor owner, removes. One member at a limit stops nobody else; a full space still allows everything but new comments. Only the anchor owner sets who may comment. |
 
-Unit tests: `protocol.test.ts` (both hosts), `restore.test.ts` (a database file put back twice; old marks are `gone`), `feedClient.test.ts` (the 60 s watchdog, resume,
+Unit tests: `protocol.test.ts` (both hosts), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
 echo), `queue.test.ts` (per-space queues), `hosts.test.ts` (no scenario runs on one host only),
 and the drill's: `report.test.ts` (the scenario run against the local host with 200 writes, then
 summarized), `mint.test.ts`, `stagingUrl.test.ts`, `costProbe.test.ts`; and `localHost.test.ts` (an absent space is indistinguishable on the feed,

@@ -1,7 +1,7 @@
 // spaceClient.ts — the verbs of the wire contract (STORE_PORTABILITY_SPEC §5.5.3) over HTTP, for
 // one space and one token holder. Runtime-neutral: it uses `fetch`.
 import { feedPath, verbPath } from '../core/http';
-import { ERROR, OP, VERB, type ErrorCode, type Mark, type Role, type RoomMessage, type Verb } from '../core/protocol';
+import { ERROR, OP, VERB, type ErrorCode, type Mark, type Role, type RoomLimits, type RoomMessage, type Verb, type Who } from '../core/protocol';
 
 /** What an error may carry besides its code; each code's own fields are in protocol.ts. */
 export interface ErrorDetail {
@@ -9,6 +9,10 @@ export interface ErrorDetail {
   first?: Mark;
   last?: Mark;
   limitBytes?: number;
+  who?: Who;
+  limit?: keyof RoomLimits;
+  /** Seconds. */
+  retryAfter?: number;
 }
 export type Result<T> = ({ ok: true } & T) | ({ ok: false; error: ErrorCode } & ErrorDetail);
 
@@ -79,4 +83,8 @@ export class SpaceClient {
   /** Send again with the same `retryKey` until a receipt comes: it is stored once. */
   roomSend = (m: { subject: string; retryKey: string; body: string; loci?: string[]; re?: Mark }) => this.call<Receipt>(VERB.roomSend, m);
   roomRead = (roomId: string, o: { after?: Mark; at?: Mark; limit?: number } = {}) => this.call<RoomPage>(VERB.roomRead, { roomId, ...o });
+  /** With `retryKey`: only the caller's own message, sent under exactly that key. */
+  roomRemove = (roomId: string, mark: Mark, retryKey?: string) => this.call(VERB.roomRemove, { roomId, mark, retryKey });
+  commentPolicy = () => this.call<{ who: Who; mayComment: boolean; mayManage: boolean }>(VERB.commentPolicy);
+  setCommentPolicy = (who: Who) => this.call(VERB.setCommentPolicy, { who });
 }

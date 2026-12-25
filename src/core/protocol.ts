@@ -24,6 +24,28 @@ export const MAX_LOCUS_LENGTH = 512;
 /** One `roomRead` answers at most this many messages, and about this many bytes of content. */
 export const ROOM_READ_LIMIT = 100;
 export const ROOM_READ_BYTES = 1024 * 1024;
+/**
+ * What comments may take up (MAILBOXES_SPEC R-MB-10). A limit refuses a new message; it never drops
+ * an old one, and never stands in the way of reading, a removal, a membership change or a file.
+ * Removed messages do not count, except toward `senderTotal`.
+ */
+export const ROOM_LIMITS = {
+  /** One sender's `roomSend` requests in RATE_WINDOW_MS, retries included. */
+  senderRate: 30,
+  /** One sender in one room: far below `roomMessages`, so nobody can close a document's comments. */
+  senderRoomMessages: 500,
+  senderMessages: 5_000,
+  senderBytes: 16 * 1024 * 1024,
+  /** Rooms one sender started that are on their path and hold a message. */
+  senderRooms: 1_000,
+  /** Everything one sender ever stored here: a removed message keeps its place. */
+  senderTotal: 10_000,
+  roomMessages: 5_000,
+  spaceMessages: 50_000,
+  spaceBytes: 256 * 1024 * 1024,
+};
+export type RoomLimits = typeof ROOM_LIMITS;
+export const RATE_WINDOW_MS = 60_000;
 /** The largest request body either host reads. */
 export const MAX_BODY_BYTES = 32 * 1024 * 1024;
 /** A snapshot is sent as frames of about this many bytes of file data (always at least one file). */
@@ -62,6 +84,10 @@ export const ERROR = {
   gone: 'gone',
   /** One message's content is over its limit. Carries `limitBytes`. */
   tooLarge: 'tooLarge',
+  /** The space's owner does not let this member comment. Carries `who` (R-MB-39). */
+  commentsOff: 'commentsOff',
+  /** A new comment is over a limit. Carries `limit`, and `retryAfter` in seconds for the rate. */
+  quotaExceeded: 'quotaExceeded',
   /** The host failed; nothing about the request or the space. */
   internal: 'internal',
 } as const;
@@ -76,6 +102,8 @@ const HTTP_STATUS: Record<ErrorCode, number> = {
   notShared: 409,
   gone: 410,
   tooLarge: 413,
+  commentsOff: 403,
+  quotaExceeded: 429,
   internal: 500,
 };
 
@@ -103,6 +131,9 @@ export const VERB = {
   roomInfo: 'roomInfo',
   roomSend: 'roomSend',
   roomRead: 'roomRead',
+  roomRemove: 'roomRemove',
+  commentPolicy: 'commentPolicy',
+  setCommentPolicy: 'setCommentPolicy',
 } as const;
 export type Verb = (typeof VERB)[keyof typeof VERB];
 export const isVerb = (x: string): x is Verb => Object.hasOwn(VERB, x);
@@ -214,6 +245,11 @@ export const KIND = {
 } as const;
 export type Kind = (typeof KIND)[keyof typeof KIND];
 
+/** Who may write new comments in a space (R-MB-39). */
+export const WHO = { members: 'members', writers: 'writers', nobody: 'nobody' } as const;
+export type Who = (typeof WHO)[keyof typeof WHO];
+export const mayComment = (who: Who, role: Role): boolean => who === WHO.members || (who === WHO.writers && canWrite(role));
+
 /** What a sender supplies. A retry is compared on exactly this (R-MB-5). */
 export interface Content {
   body: string;
@@ -310,6 +346,26 @@ export function parseRoomSend(body: unknown): RoomSend | typeof ERROR.tooLarge |
   const content: Content = { body: body.body, loci, re };
   if (byteLength(PAYLOAD_FORMS[PAYLOAD_FORM].write(content)) > MAX_MESSAGE_BYTES) return ERROR.tooLarge;
   return { subject: body.subject, retryKey: body.retryKey, content };
+}
+
+/** With a `retryKey`, only the caller's own message sent under exactly that key (R-MB-40). */
+export interface RoomRemoval {
+  roomId: string;
+  mark: Mark;
+  retryKey?: string;
+}
+
+export function parseRoomRemove(body: unknown): RoomRemoval | null {
+  if (!isObject(body) || !isRoomId(body.roomId)) return null;
+  const mark = parseMark(body.mark);
+  if (!mark) return null;
+  if (body.retryKey === undefined) return { roomId: body.roomId, mark };
+  // A key that is there and unusable must not fall through to the removal without one.
+  return isToken(body.retryKey, MAX_RETRY_KEY_LENGTH) ? { roomId: body.roomId, mark, retryKey: body.retryKey } : null;
+}
+
+export function parseSetCommentPolicy(body: unknown): { who: Who } | null {
+  return isObject(body) && typeof body.who === 'string' && Object.hasOwn(WHO, body.who) ? { who: body.who as Who } : null;
 }
 
 /** `after` continues a reading, `at` asks for one message; with neither, from the first message. */
