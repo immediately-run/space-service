@@ -1,9 +1,16 @@
 // spaceClient.ts — the verbs of the wire contract (STORE_PORTABILITY_SPEC §5.5.3) over HTTP, for
 // one space and one token holder. Runtime-neutral: it uses `fetch`.
 import { feedPath, verbPath } from '../core/http';
-import { ERROR, OP, VERB, type ErrorCode, type Role, type Verb } from '../core/protocol';
+import { ERROR, OP, VERB, type ErrorCode, type Mark, type Role, type RoomMessage, type Verb } from '../core/protocol';
 
-export type Result<T> = ({ ok: true } & T) | { ok: false; error: ErrorCode; paths?: string[] };
+/** What an error may carry besides its code; each code's own fields are in protocol.ts. */
+export interface ErrorDetail {
+  paths?: string[];
+  first?: Mark;
+  last?: Mark;
+  limitBytes?: number;
+}
+export type Result<T> = ({ ok: true } & T) | ({ ok: false; error: ErrorCode } & ErrorDetail);
 
 export interface WriteOptions {
   /** The rev this write is based on (0: the path must hold no file). Absent: last writer wins. */
@@ -13,6 +20,20 @@ export interface WriteOptions {
 }
 
 export type CommitChange = { op: typeof OP.put; path: string; data: unknown; basedOn?: number } | { op: typeof OP.delete; path: string; basedOn?: number };
+
+/** A document's comments as its reader needs them before reading; null before the first comment. */
+export interface RoomInfo {
+  room: { id: string; first?: Mark; last?: Mark; unreadHead: Mark | null } | null;
+  /** Whether `checkMark` still names a message; only when one was sent and there is a room. */
+  markOk?: boolean;
+}
+/** The message is stored. It says nothing about who has seen it. */
+export interface Receipt {
+  roomId: string;
+  mark: Mark;
+  removed?: true;
+}
+export type RoomPage = { gone?: undefined; messages: RoomMessage[]; more: boolean } | { gone: true; first?: Mark; last?: Mark };
 
 export interface SpaceClientOptions {
   /** `http(s)://host[:port]` of the service. */
@@ -39,7 +60,8 @@ export class SpaceClient {
     });
     const out = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     if (res.status === 200 && out) return { ok: true, ...(out as T) };
-    return { ok: false, error: (out?.error as ErrorCode | undefined) ?? ERROR.invalid, ...(Array.isArray(out?.paths) ? { paths: out.paths as string[] } : {}) };
+    const { error, ...detail } = out ?? {};
+    return { ...(detail as ErrorDetail), ok: false, error: (error as ErrorCode | undefined) ?? ERROR.invalid };
   }
 
   create = () => this.call<{ seq: number }>(VERB.create);
@@ -52,4 +74,9 @@ export class SpaceClient {
   setRole = (uid: string, role: Role) => this.call<{ seq: number }>(VERB.setRole, { uid, role });
   unshare = (uid: string) => this.call<{ seq: number }>(VERB.unshare, { uid });
   softDelete = () => this.call<{ seq: number }>(VERB.softDelete);
+
+  roomInfo = (subject: string, checkMark?: Mark) => this.call<RoomInfo>(VERB.roomInfo, { subject, checkMark });
+  /** Send again with the same `retryKey` until a receipt comes: it is stored once. */
+  roomSend = (m: { subject: string; retryKey: string; body: string; loci?: string[]; re?: Mark }) => this.call<Receipt>(VERB.roomSend, m);
+  roomRead = (roomId: string, o: { after?: Mark; at?: Mark; limit?: number } = {}) => this.call<RoomPage>(VERB.roomRead, { roomId, ...o });
 }

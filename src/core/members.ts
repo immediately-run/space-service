@@ -27,6 +27,15 @@ export function roleOf(store: Store, uid: string): Role | null {
   return store.exec<{ role: Role }>('SELECT role FROM members WHERE uid = ?', uid).toArray()[0]?.role ?? null;
 }
 
+/**
+ * Whether anyone but the anchor owner can read the space. The latch alone does not say: a space
+ * shared only with readers never sets it. This stands in for the space's own Shared mark, which
+ * IR-71 adds; then this function reads that and nothing else changes.
+ */
+export function isShared(store: Store): boolean {
+  return spaceRow(store)!.ever_shared === 1 || store.exec<{ n: number }>('SELECT COUNT(*) AS n FROM (SELECT 1 FROM members LIMIT 2)').one().n > 1;
+}
+
 /** Create the space with `uid` as its anchor owner. False when it already exists. */
 export function create(store: Store, uid: string): boolean {
   return store.transaction(() => {

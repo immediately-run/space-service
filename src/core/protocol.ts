@@ -14,6 +14,16 @@ export const FEED_RETENTION = 256;
 export const MAX_PATH_BYTES = 1024;
 export const MAX_OP_ID_LENGTH = 128;
 export const MAX_UID_LENGTH = 256;
+/** The largest message, as the UTF-8 bytes of its canonical payload (MAILBOXES_SPEC R-MB-10). */
+export const MAX_MESSAGE_BYTES = 16 * 1024;
+/** The host puts its own prefix in front of an app's key, so this is longer than an app may use. */
+export const MAX_RETRY_KEY_LENGTH = 256;
+/** How many places one message may name, and how long each may be (R-MB-22). */
+export const MAX_LOCI = 50;
+export const MAX_LOCUS_LENGTH = 512;
+/** One `roomRead` answers at most this many messages, and about this many bytes of content. */
+export const ROOM_READ_LIMIT = 100;
+export const ROOM_READ_BYTES = 1024 * 1024;
 /** The largest request body either host reads. */
 export const MAX_BODY_BYTES = 32 * 1024 * 1024;
 /** A snapshot is sent as frames of about this many bytes of file data (always at least one file). */
@@ -44,14 +54,30 @@ export const ERROR = {
   boundExceeded: 'boundExceeded',
   /** A granted caller sent a malformed request. */
   invalid: 'invalid',
-  /** A granted caller read a path that holds no file. */
+  /** A granted caller read a path that holds no file, or commented first on one that holds nothing. */
   notFound: 'notFound',
+  /** The space is Private, so nobody else could read the message (R-MB-1). */
+  notShared: 'notShared',
+  /** A request named a mark that no message has any more. Carries `first` and `last` (R-MB-8). */
+  gone: 'gone',
+  /** One message's content is over its limit. Carries `limitBytes`. */
+  tooLarge: 'tooLarge',
   /** The host failed; nothing about the request or the space. */
   internal: 'internal',
 } as const;
 export type ErrorCode = (typeof ERROR)[keyof typeof ERROR];
 
-const HTTP_STATUS: Record<ErrorCode, number> = { forbidden: 403, conflict: 409, boundExceeded: 413, invalid: 400, notFound: 404, internal: 500 };
+const HTTP_STATUS: Record<ErrorCode, number> = {
+  forbidden: 403,
+  conflict: 409,
+  boundExceeded: 413,
+  invalid: 400,
+  notFound: 404,
+  notShared: 409,
+  gone: 410,
+  tooLarge: 413,
+  internal: 500,
+};
 
 /** A verb's answer: an HTTP status and a JSON body. */
 export interface Reply {
@@ -74,6 +100,9 @@ export const VERB = {
   setRole: 'setRole',
   unshare: 'unshare',
   softDelete: 'softDelete',
+  roomInfo: 'roomInfo',
+  roomSend: 'roomSend',
+  roomRead: 'roomRead',
 } as const;
 export type Verb = (typeof VERB)[keyof typeof VERB];
 export const isVerb = (x: string): x is Verb => Object.hasOwn(VERB, x);
@@ -164,6 +193,145 @@ export function parseSetRole(body: unknown): { uid: string; role: Role } | null 
 
 export function parseUnshare(body: unknown): { uid: string } | null {
   return isObject(body) && isUid(body.uid) ? { uid: body.uid } : null;
+}
+
+// ── Rooms: messages about a document (MAILBOXES_SPEC §4–§6) ─────────────────────────────────
+
+/**
+ * A message's name: its position in the room, and the random id it was stored with. A restored
+ * space hands out the same positions again, but never the same ids (R-MB-8).
+ */
+export interface Mark {
+  position: number;
+  id: string;
+}
+
+export const KIND = {
+  /** What a member sent. */
+  message: 'message',
+  /** The service's own: the message `re` names was removed (R-MB-12). */
+  removed: 'removed',
+} as const;
+export type Kind = (typeof KIND)[keyof typeof KIND];
+
+/** What a sender supplies. A retry is compared on exactly this (R-MB-5). */
+export interface Content {
+  body: string;
+  /** The places in the document the message is about, in the document app's own grammar. */
+  loci: string[];
+  /** The message this one answers. */
+  re: Mark | null;
+}
+
+/** One canonical form of a message's content: `write` gives its only text, `read` takes it back. */
+export interface PayloadForm {
+  write(c: Content): string;
+  read(payload: string): Content;
+}
+
+/**
+ * The canonical forms by number: JSON with sorted keys and no key for what is absent. **A form is
+ * never edited once merged**, because a stored message is compared in the form it was stored in; a
+ * change is a new number. protocol.test.ts holds the bytes of each. PAYLOAD_FORM is the one new
+ * messages get.
+ */
+export const PAYLOAD_FORMS: Record<number, PayloadForm> = {
+  1: {
+    write: ({ body, loci, re }) => JSON.stringify({ body, ...(loci.length ? { loci } : {}), ...(re ? { re: { id: re.id, position: re.position } } : {}) }),
+    read(payload) {
+      const { body, loci = [], re = null } = JSON.parse(payload) as { body: string; loci?: string[]; re?: Mark };
+      return { body, loci, re };
+    },
+  },
+};
+export const PAYLOAD_FORM = 1;
+
+/** A message as `roomRead` answers it. */
+export interface RoomMessage {
+  mark: Mark;
+  sender: string;
+  ts: number;
+  kind: Kind;
+  /** Empty when the message was removed. */
+  body: string;
+  loci?: string[];
+  re?: Mark;
+  removed?: true;
+  /** Only on the caller's own messages. */
+  retryKey?: string;
+}
+
+/**
+ * A document's path: `/`, or `/a/b` with no empty, `.` or `..` part. There is one spelling for each
+ * document, so two people always reach the same room.
+ */
+export const isDocumentPath = (x: unknown): x is string => isPath(x) && (x === '/' || (x.startsWith('/') && x.slice(1).split('/').every((p) => p !== '' && p !== '.' && p !== '..')));
+
+const isToken = (x: unknown, max: number): x is string => typeof x === 'string' && x.length > 0 && x.length <= max && !x.includes('\0') && wellFormed(x);
+const isRoomId = (x: unknown): x is string => isToken(x, 64);
+
+function parseMark(x: unknown): Mark | null {
+  return isObject(x) && isSeq(x.position) && x.position > 0 && isToken(x.id, 64) ? { position: x.position, id: x.id } : null;
+}
+
+export interface RoomInfoQuery {
+  subject: string;
+  /** A mark the caller holds, to learn whether it still names a message. */
+  checkMark?: Mark;
+}
+
+export function parseRoomInfo(body: unknown): RoomInfoQuery | null {
+  if (!isObject(body) || !isDocumentPath(body.subject)) return null;
+  if (body.checkMark === undefined) return { subject: body.subject };
+  const checkMark = parseMark(body.checkMark);
+  return checkMark && { subject: body.subject, checkMark };
+}
+
+export interface RoomSend {
+  subject: string;
+  retryKey: string;
+  content: Content;
+}
+
+const SEND_FIELDS = new Set(['subject', 'retryKey', 'body', 'loci', 're']);
+
+/**
+ * A `roomSend` body: `{ subject, retryKey, body, loci?, re? }`, and no other field. A field this
+ * version does not know would be lost behind a receipt that says the message is stored, so a
+ * newer caller is refused instead. `kind` is the service's to say.
+ */
+export function parseRoomSend(body: unknown): RoomSend | typeof ERROR.tooLarge | null {
+  if (!isObject(body) || !isDocumentPath(body.subject) || !isToken(body.retryKey, MAX_RETRY_KEY_LENGTH) || !Object.keys(body).every((k) => SEND_FIELDS.has(k))) return null;
+  if (typeof body.body !== 'string' || body.body === '' || !wellFormed(body.body)) return null;
+  const loci = body.loci ?? [];
+  if (!Array.isArray(loci) || loci.length > MAX_LOCI || !loci.every((l): l is string => isToken(l, MAX_LOCUS_LENGTH))) return null;
+  const re = body.re === undefined || body.re === null ? null : parseMark(body.re);
+  if (body.re !== undefined && body.re !== null && !re) return null;
+  const content: Content = { body: body.body, loci, re };
+  if (byteLength(PAYLOAD_FORMS[PAYLOAD_FORM].write(content)) > MAX_MESSAGE_BYTES) return ERROR.tooLarge;
+  return { subject: body.subject, retryKey: body.retryKey, content };
+}
+
+/** `after` continues a reading, `at` asks for one message; with neither, from the first message. */
+export interface RoomReadQuery {
+  roomId: string;
+  after?: Mark;
+  at?: Mark;
+  limit: number;
+}
+
+export function parseRoomRead(body: unknown): RoomReadQuery | null {
+  if (!isObject(body) || !isRoomId(body.roomId) || (body.after !== undefined && body.at !== undefined)) return null;
+  const limit = body.limit ?? ROOM_READ_LIMIT;
+  if (!isSeq(limit) || limit < 1 || limit > ROOM_READ_LIMIT) return null;
+  const q: RoomReadQuery = { roomId: body.roomId, limit };
+  for (const key of ['after', 'at'] as const) {
+    if (body[key] === undefined) continue;
+    const mark = parseMark(body[key]);
+    if (!mark) return null;
+    q[key] = mark;
+  }
+  return q;
 }
 
 // ── The feed: one WebSocket per mounted space ───────────────────────────────────────────────

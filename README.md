@@ -27,6 +27,7 @@ src/core/         runtime-neutral: the whole service
   auth.ts           the token verifier (ES256, audience-bound, exp required)
   files.ts          file records, the rev CAS, the atomic commit, the change log
   members.ts        roles, the latch, the tombstone
+  rooms.ts          comments on a document: positions, retry keys, reading
   feed.ts           hello / resume / snapshot, delta fan-out, the revocation push, expiry
   space.ts          SpaceCore: one space; what both hosts instantiate
   http.ts           routes, bearer token, body, response (Fetch API only)
@@ -80,6 +81,9 @@ It is never the identity provider's ID token.
 | `setRole` | `{ uid, role }` | `{ seq }` | owner |
 | `unshare` | `{ uid }` | `{ seq }` | owner |
 | `softDelete` | — | `{ seq }` | owner |
+| `roomInfo` | `{ subject, checkMark? }` | `{ room: null }`, or `{ room: { id, first, last, unreadHead }, markOk? }` | any member |
+| `roomSend` | `{ subject, retryKey, body, loci?, re? }` | `{ roomId, mark, removed? }` | any member |
+| `roomRead` | `{ roomId, after? \| at?, limit? }` | `{ messages, more }`, or `{ gone: true, first, last }` | any member |
 
 - `data` is the file record, any JSON value, opaque to the service; at most `MAX_FILE_SIZE`
   (1,000,000) bytes as JSON.
@@ -97,13 +101,39 @@ Errors are `{ error }` with a status:
 | `error` | Status | Meaning |
 |---|---|---|
 | `forbidden` | 403 | anything ungranted — bad token, no membership, deleted space, absent space — always the identical body |
-| `conflict` | 409 | a `basedOn` was stale; `paths` names them; nothing was written |
+| `conflict` | 409 | a `basedOn` was stale and `paths` names them, or a `retryKey` was used for other content; nothing was written |
 | `boundExceeded` | 413 | a commit over `COMMIT_BOUND`; nothing was written |
 | `invalid` | 400 | a granted caller sent a malformed request |
-| `notFound` | 404 | a granted caller read a path that holds no file |
+| `notFound` | 404 | a granted caller read a path that holds no file, or commented first on a document that is not there |
+| `notShared` | 409 | a comment in a space nobody else can read |
+| `gone` | 410 | a `re` names a mark that no message has any more; `first` and `last` are the marks there are |
+| `tooLarge` | 413 | one message's content is over `MAX_MESSAGE_BYTES`; `limitBytes` says how much fits |
 
 Authority is decided before the body is looked at, so a caller without the grant gets `forbidden`
 whether or not the request was well-formed.
+
+### Comments
+
+`MAILBOXES_SPEC` §4–§6 is the design (IR-196). A document's comments are one **room**, which its
+first comment creates. Every member reads it and writes to it, readers included.
+
+- **`subject`** is the document's path: `/`, or `/a/b` with no empty, `.` or `..` part. A document is
+  a file, or a folder with a file somewhere below it.
+- **A mark is `{ position, id }`.** Positions count from 1 in each room without a gap. The id is
+  random, so a mark from before a restore never names the message that has its position now: a
+  reader is answered `gone`, and starts again or shows that something is missing.
+- **`retryKey` makes a send happen once.** The same key with the same content gets the first receipt,
+  for as long as the room exists; with other content it is a `conflict`. The key is looked up before
+  anything that can refuse a new message, so a retry is answered although the document was renamed
+  or the space is no longer shared. Keys are apart for each sender. The service does not interpret
+  them: keeping two apps of one person apart is the host's part of the key.
+- **Content is compared in a canonical form with a number** (`PAYLOAD_FORMS`). A stored message is
+  compared in the form it was stored in, so a form is never edited once merged.
+- **A field that `roomSend` does not know is `invalid`.** Dropping it would lose what a newer caller
+  sent, behind a receipt that says it is stored.
+- **`unreadHead`** is the last message that can make the room unread for the caller: not their own,
+  not a removed one, not one of the service's.
+- `retryKey` comes back only on the caller's own messages.
 
 ### The feed — `GET /v1/spaces/{spaceId}/feed`, a WebSocket per mounted space
 
@@ -162,8 +192,9 @@ are signed by a real signer with a key made for the run.
 | S-SS-6 | `S-SS-6.latch.test.ts` | `setRole` to a non-owner writer sets the latch in the same transaction. Raw statements that would unset it, or skip it, fail on the schema's triggers. |
 | S-SS-7 | `S-SS-7.token.test.ts` | An expired token, a wrong audience, a foreign key, a missing `exp` and a non-member all get the identical `forbidden`. A socket closes at its token's `exp` on the fake clock. |
 | S-SS-8 | `S-SS-8.echo.test.ts` | A delta carries its writer's `opId`, live and replayed. |
+| S-SS-9 | `S-SS-9.comments.test.ts` | Concurrent comments take contiguous positions in one room. A retry gets the first receipt; other content is a `conflict`. A mark whose id does not match is `gone`. A later member reads the whole history; a removed one gets the `forbidden` of a space that never was. |
 
-Unit tests: `protocol.test.ts` (both hosts), `feedClient.test.ts` (the 60 s watchdog, resume,
+Unit tests: `protocol.test.ts` (both hosts), `restore.test.ts` (a database file put back twice; old marks are `gone`), `feedClient.test.ts` (the 60 s watchdog, resume,
 echo), `queue.test.ts` (per-space queues), `hosts.test.ts` (no scenario runs on one host only),
 and the drill's: `report.test.ts` (the scenario run against the local host with 200 writes, then
 summarized), `mint.test.ts`, `stagingUrl.test.ts`, `costProbe.test.ts`; and `localHost.test.ts` (an absent space is indistinguishable on the feed,
@@ -263,6 +294,14 @@ rediscovered.
 - **Known limit: a stuck space still answers pings.** Heartbeats are answered outside the core
   on both hosts (that is what lets an object hibernate), so a holder's watchdog proves the
   connection, not that the space is processing requests.
+- **Whether a space is shared is worked out from its members** (`members.isShared`): the latch is set,
+  or somebody besides the owner is in it. The latch alone misses a space shared only with readers.
+  IR-71 gives the space an explicit Shared mark, and this function then reads that.
+- **A comment's `subject` is held to one spelling; a file's path is not.** File paths stay as opaque as
+  they were. A host that writes them without a leading `/` gets a space where nothing can be
+  commented on, so the adapter (IR-75) must write `/a/b`.
+- **An archived room keeps its last path**, out of reach by it, so that whoever lists archived
+  discussions can say what they were about.
 - **The staging route needs a DNS record.** `[env.staging]` uses a zone route, as Baton does, so
   the hostname must resolve through Cloudflare before the first drill.
 - **The cost probe's query is unverified against the live API.** Its dataset and field names
