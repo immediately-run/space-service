@@ -109,7 +109,7 @@ Errors are `{ error }` with a status:
 | `invalid` | 400 | a granted caller sent a malformed request |
 | `notFound` | 404 | a granted caller read a path that holds no file, or commented first on a document that is not there |
 | `notShared` | 409 | a comment in a space nobody else can read |
-| `gone` | 410 | a `re` names a mark that no message has any more; `first` and `last` are the marks there are |
+| `gone` | 410 | a `re`, or the mark to remove, names no message any more; `first` and `last` are the marks there are |
 | `tooLarge` | 413 | one message's content is over `MAX_MESSAGE_BYTES`; `limitBytes` says how much fits |
 | `commentsOff` | 403 | the owner does not let this member comment; `who` is the setting |
 | `quotaExceeded` | 429 | a new comment is over the limit named by `limit`; `retryAfter` (seconds) when waiting helps |

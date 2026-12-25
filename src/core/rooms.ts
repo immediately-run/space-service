@@ -40,6 +40,7 @@ interface RoomRow {
   head: number;
   archived: number;
   messages: number;
+  created_by: string;
 }
 
 interface MessageRow {
@@ -55,7 +56,7 @@ interface MessageRow {
   removed: number;
 }
 
-const ROOM = 'SELECT id, subject, head, archived, messages FROM rooms';
+const ROOM = 'SELECT id, subject, head, archived, messages, created_by FROM rooms';
 const MESSAGE = 'SELECT room_id, position, id, sender, ts, retry_key, kind, form, payload, removed FROM room_messages';
 
 /** The live comment room of a document, or null. */
@@ -145,7 +146,9 @@ function overLimit(store: Store, uid: string, room: RoomRow | null, bytes: numbe
     const here = store.exec<{ messages: number }>('SELECT messages FROM room_sender_messages WHERE room_id = ? AND sender = ?', room.id, uid).toArray()[0]?.messages ?? 0;
     if (here + 1 > limits.senderRoomMessages) return 'senderRoomMessages';
     if (room.messages + 1 > limits.roomMessages) return 'roomMessages';
-  } else {
+  }
+  // A new room, or one of theirs that stopped counting when its last message was removed.
+  if (!room || (room.messages === 0 && room.created_by === uid)) {
     const started = store.exec<{ n: number }>('SELECT COUNT(*) AS n FROM rooms WHERE created_by = ? AND archived = 0 AND messages > 0', uid).one().n;
     if (started + 1 > limits.senderRooms) return 'senderRooms';
   }
@@ -201,7 +204,7 @@ export function send(store: Store, uid: string, role: Role, q: RoomSend, limits:
     if (!room && !files.exists(store, q.subject)) return fail(ERROR.notFound);
     if (q.content.re && !(room && messageAt(store, room.id, q.content.re))) return fail(ERROR.gone, room ? { ...ends(store, room.id) } : {});
 
-    const bytes = byteLength(PAYLOAD_FORMS[PAYLOAD_FORM](q.content));
+    const bytes = byteLength(PAYLOAD_FORMS[PAYLOAD_FORM].write(q.content));
     const limit = overLimit(store, uid, room, bytes, limits);
     if (limit) return fail(ERROR.quotaExceeded, { limit });
 
