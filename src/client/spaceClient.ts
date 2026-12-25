@@ -71,8 +71,9 @@ export class SpaceClient {
   create = () => this.call<{ seq: number }>(VERB.create);
   put = (path: string, data: unknown, o: WriteOptions = {}) => this.call<{ seq: number; rev: number }>(VERB.put, { path, data, ...o });
   delete = (path: string, o: WriteOptions = {}) => this.call<{ seq: number }>(VERB.delete, { path, ...o });
-  /** Every change or none, as one delta: a rename is `[delete old, put new]`. */
   /**
+   * Every change or none, as one delta: a rename is `[delete old, put new]`.
+   *
    * `moves` says which documents or folders moved, so that their comments follow. `unmoved` lists
    * the documents whose comments did not; some never will, so do not send a move in a loop.
    */

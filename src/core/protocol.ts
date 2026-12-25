@@ -295,13 +295,26 @@ export interface Content {
   re: Mark | null;
 }
 
+/** One canonical form of a message's content: `write` gives its only text, `read` takes it back. */
+export interface PayloadForm {
+  write(c: Content): string;
+  read(payload: string): Content;
+}
+
 /**
- * The canonical forms of a message's content, by number: JSON with sorted keys and no key for what
- * is absent. **A form is never edited once merged**, because a stored message is compared in the
- * form it was stored in; a change is a new number. PAYLOAD_FORM is the one new messages get.
+ * The canonical forms by number: JSON with sorted keys and no key for what is absent. **A form is
+ * never edited once merged**, because a stored message is compared in the form it was stored in; a
+ * change is a new number. protocol.test.ts holds the bytes of each. PAYLOAD_FORM is the one new
+ * messages get.
  */
-export const PAYLOAD_FORMS: Record<number, (c: Content) => string> = {
-  1: ({ body, loci, re }) => JSON.stringify({ body, ...(loci.length ? { loci } : {}), ...(re ? { re: { id: re.id, position: re.position } } : {}) }),
+export const PAYLOAD_FORMS: Record<number, PayloadForm> = {
+  1: {
+    write: ({ body, loci, re }) => JSON.stringify({ body, ...(loci.length ? { loci } : {}), ...(re ? { re: { id: re.id, position: re.position } } : {}) }),
+    read(payload) {
+      const { body, loci = [], re = null } = JSON.parse(payload) as { body: string; loci?: string[]; re?: Mark };
+      return { body, loci, re };
+    },
+  },
 };
 export const PAYLOAD_FORM = 1;
 
@@ -352,16 +365,22 @@ export interface RoomSend {
   content: Content;
 }
 
-/** A `roomSend` body: `{ subject, retryKey, body, loci?, re? }`. It names no `kind`: that is the service's. */
+const SEND_FIELDS = new Set(['subject', 'retryKey', 'body', 'loci', 're']);
+
+/**
+ * A `roomSend` body: `{ subject, retryKey, body, loci?, re? }`, and no other field. A field this
+ * version does not know would be lost behind a receipt that says the message is stored, so a
+ * newer caller is refused instead. `kind` is the service's to say.
+ */
 export function parseRoomSend(body: unknown): RoomSend | typeof ERROR.tooLarge | null {
-  if (!isObject(body) || !isDocumentPath(body.subject) || !isToken(body.retryKey, MAX_RETRY_KEY_LENGTH) || body.kind !== undefined) return null;
+  if (!isObject(body) || !isDocumentPath(body.subject) || !isToken(body.retryKey, MAX_RETRY_KEY_LENGTH) || !Object.keys(body).every((k) => SEND_FIELDS.has(k))) return null;
   if (typeof body.body !== 'string' || body.body === '' || !wellFormed(body.body)) return null;
   const loci = body.loci ?? [];
   if (!Array.isArray(loci) || loci.length > MAX_LOCI || !loci.every((l): l is string => isToken(l, MAX_LOCUS_LENGTH))) return null;
   const re = body.re === undefined || body.re === null ? null : parseMark(body.re);
   if (body.re !== undefined && body.re !== null && !re) return null;
   const content: Content = { body: body.body, loci, re };
-  if (byteLength(PAYLOAD_FORMS[PAYLOAD_FORM](content)) > MAX_MESSAGE_BYTES) return ERROR.tooLarge;
+  if (byteLength(PAYLOAD_FORMS[PAYLOAD_FORM].write(content)) > MAX_MESSAGE_BYTES) return ERROR.tooLarge;
   return { subject: body.subject, retryKey: body.retryKey, content };
 }
 

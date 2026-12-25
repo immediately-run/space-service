@@ -71,6 +71,8 @@ it('S-SS-10: a reader who is past a removed comment learns of it, and it makes n
   // Again: nothing happens, and nothing more is announced.
   expect((await remove(owner, sent[4])).status).toBe(200);
   expect((await info(w)).last.position).toBe(7);
+  // The announcement says who removed it, not who wrote it.
+  expect((await read(w, { after: { position: 6, id: (await read(w))[5].mark.id } }))[0].sender).toBe('user:owner');
 });
 
 it('S-SS-10: only the sender with the right key, or the anchor owner without one, removes a comment (G-MB-7)', async () => {
@@ -92,6 +94,9 @@ it('S-SS-10: only the sender with the right key, or the anchor owner without one
   expect((await remove(owner, own, 'app-two/k')).status).toBe(200);
   expect((await remove(owner, theirs)).status).toBe(200);
   expect((await remove(r, first)).status).toBe(200);
+  // Being removed already gives nobody the right to have asked.
+  expect((await remove(r, first, 'app-two/k')).status).toBe(403);
+  expect((await remove(co, first)).status).toBe(403);
   const messages = await read(w);
   expect(messages.map((m) => m.kind)).toEqual(['message', 'message', 'message', 'removed', 'removed', 'removed']);
   // The service's own messages are not anyone's to remove, the anchor owner's included.
@@ -102,9 +107,26 @@ it('S-SS-10: only the sender with the right key, or the anchor owner without one
 it('S-SS-10: a removal under a mark that names nothing is gone, and leaves what has its position (G-MB-3)', async () => {
   const { owner, r, send, remove, read } = await commented();
   const sent = await send(r, 'a');
-  const stale = await remove(owner, { body: { roomId: sent.body.roomId, mark: { position: 1, id: 'from-before-the-restore' } } });
-  expect([stale.status, stale.body]).toEqual([410, { error: 'gone', first: sent.body.mark, last: sent.body.mark }]);
+  const elsewhere = (await send(r, 'b', '/d1')).body.mark;
+  for (const mark of [{ position: 1, id: 'from-before-the-restore' }, { position: 2, id: sent.body.mark.id }, elsewhere]) {
+    const stale = await remove(owner, { body: { roomId: sent.body.roomId, mark } });
+    expect([stale.status, stale.body]).toEqual([410, { error: 'gone', first: sent.body.mark, last: sent.body.mark }]);
+  }
   expect((await read(r))[0].body).toBe('a');
+});
+
+it('S-SS-10: a removal that fails halfway changes nothing', async () => {
+  const { spaceId, r, send, remove, read } = await commented();
+  const { roomId, mark } = (await send(r, 'a')).body;
+  await withCore(spaceId, (core) => {
+    // The content is erased, and then the announcement cannot be stored.
+    core.store.script("CREATE TRIGGER broken BEFORE INSERT ON room_messages BEGIN SELECT RAISE(ABORT, 'broken'); END");
+    expect(() => core.request('roomRemove', { uid: 'user:r', exp: core.clock.now() + 60_000 }, { roomId, mark })).toThrow('broken');
+    core.store.script('DROP TRIGGER broken');
+  });
+  expect((await read(r)).map((m) => m.body)).toEqual(['a']);
+  await countsAgree(spaceId);
+  expect((await remove(r, { body: { roomId, mark } })).status).toBe(200);
 });
 
 it('S-SS-10: nothing of a removed comment is left in any table', async () => {
@@ -179,10 +201,24 @@ it('S-SS-10: rooms started count while they hold a comment; everything ever sent
   await countsAgree(spaceId);
 });
 
+it('S-SS-10: removing and commenting again is no way past the limit on rooms (G-MB-4)', async () => {
+  const { spaceId, r, r2, send, remove } = await commented({ senderRooms: 2 });
+  const documents = [DOC, '/d1', '/d2', '/d3'];
+  for (const d of documents) await remove(r, await send(r, `first${d}`, d));
+  const again = [];
+  for (const d of documents) again.push((await send(r, `again${d}`, d)).status);
+  expect(again).toEqual([200, 200, 429, 429]);
+  // The emptied rooms are open to everyone else.
+  expect((await send(r2, 'x', '/d3')).status).toBe(200);
+  await countsAgree(spaceId);
+});
+
 it('S-SS-10: limits on size count what is stored now, for a member and for the space (G-MB-4)', async () => {
-  const size = (body: string) => JSON.stringify({ body }).length;
-  const { spaceId, r, r2, send, remove } = await commented({ senderBytes: size('x'.repeat(100)), spaceBytes: size('x'.repeat(100)) + size('yy') });
-  const large = await send(r, 'large', DOC, 'x'.repeat(100));
+  // In UTF-8 bytes: `é` is two.
+  const size = (body: string) => new TextEncoder().encode(JSON.stringify({ body })).length;
+  const { spaceId, r, r2, send, remove } = await commented({ senderBytes: size('é'.repeat(100)), spaceBytes: size('é'.repeat(100)) + size('yy') });
+  expect((await send(r, 'too large', DOC, 'é'.repeat(101))).body.limit).toBe('senderBytes');
+  const large = await send(r, 'large', DOC, 'é'.repeat(100));
   expect(large.status).toBe(200);
   expect((await send(r, 'more', DOC, 'y')).body.limit).toBe('senderBytes');
   expect((await send(r2, 'fits', DOC, 'yy')).status).toBe(200);
@@ -209,6 +245,33 @@ it('S-SS-10: a space full of comments still allows removals, membership changes,
   await countsAgree(spaceId);
 });
 
+it('S-SS-10: of two reasons to refuse a comment, the answer is always the first', async () => {
+  const { spaceId, owner, co, w, r, r2, send } = await commented({ spaceMessages: 1 });
+  const post = (token: string, more: object) => api(spaceId, token, 'roomSend', { subject: DOC, retryKey: 'new', body: 'new', ...more });
+  await send(r, 'a');
+  const stale = { position: 9, id: 'x' };
+  expect((await post(r, { re: stale })).body.error).toBe('gone'); // and full
+  expect((await post(r, { subject: '/nothing' })).body.error).toBe('notFound'); // and full
+  await api(spaceId, owner, 'setCommentPolicy', { who: 'nobody' });
+  expect((await post(r, { subject: '/nothing' })).body.error).toBe('commentsOff');
+  expect((await post(r, { re: stale })).body.error).toBe('commentsOff');
+
+  const alone = await newSpace();
+  await api(alone.spaceId, alone.owner, 'setCommentPolicy', { who: 'nobody' });
+  expect((await api(alone.spaceId, alone.owner, 'roomSend', { subject: '/nothing', retryKey: 'k', body: 'x' })).body.error).toBe('notShared');
+  // Who may set the policy comes before what they ask for.
+  for (const token of [co, w, r2]) expect((await api(spaceId, token, 'setCommentPolicy', { who: 'everyone' })).status).toBe(403);
+});
+
+it('S-SS-10: a room at its own limit still allows removals, and then a new comment', async () => {
+  const { r, w, send, remove } = await commented({ roomMessages: 2 });
+  const sent = await send(r, 'a');
+  await send(r, 'b');
+  expect((await send(w, 'c')).body.limit).toBe('roomMessages');
+  expect((await remove(r, sent, 'a')).status).toBe(200);
+  expect((await send(w, 'c')).status).toBe(200);
+});
+
 it('S-SS-10: one member’s sends are bounded in time, retries included', async () => {
   const { spaceId, r, r2, send } = await commented({ senderRate: 3 });
   const start = Date.now();
@@ -222,6 +285,11 @@ it('S-SS-10: one member’s sends are bounded in time, retries included', async 
   expect((await send(r2, 'a')).status).toBe(200);
   await setClock(spaceId, start + RATE_WINDOW_MS);
   expect((await send(r, 'c')).status).toBe(200);
+  // The window does not start again with each send, so someone who writes steadily is never held up.
+  for (let i = 1; i <= 6; i++) {
+    await setClock(spaceId, start + (2 + i / 2) * RATE_WINDOW_MS);
+    expect((await send(r, `steady${i}`)).status).toBe(200);
+  }
   // A clock set back does not lock anyone out until it catches up.
   await setClock(spaceId, start - RATE_WINDOW_MS);
   for (const key of ['d', 'e', 'f']) expect((await send(r, key)).status).toBe(200);

@@ -37,10 +37,12 @@ import {
 
 interface RoomRow {
   id: string;
-  subject: string;
+  /** Null only for a room that is about no document; there are none yet. */
+  subject: string | null;
   head: number;
   archived: number;
   messages: number;
+  created_by: string;
 }
 
 interface MessageRow {
@@ -56,7 +58,7 @@ interface MessageRow {
   removed: number;
 }
 
-const ROOM = 'SELECT id, subject, head, archived, messages FROM rooms';
+const ROOM = 'SELECT id, subject, head, archived, messages, created_by FROM rooms';
 const MESSAGE = 'SELECT room_id, position, id, sender, ts, retry_key, kind, form, payload, removed FROM room_messages';
 
 /** The live comment room of a document, or null. */
@@ -98,7 +100,7 @@ function append(store: Store, roomId: string, m: { sender: string; ts: number; r
       m.retryKey,
       m.kind,
       PAYLOAD_FORM,
-      PAYLOAD_FORMS[PAYLOAD_FORM](m.content),
+      PAYLOAD_FORMS[PAYLOAD_FORM].write(m.content),
     )
     .toArray();
   store.exec('UPDATE rooms SET head = ? WHERE id = ?', position, roomId).toArray();
@@ -146,7 +148,9 @@ function overLimit(store: Store, uid: string, room: RoomRow | null, bytes: numbe
     const here = store.exec<{ messages: number }>('SELECT messages FROM room_sender_messages WHERE room_id = ? AND sender = ?', room.id, uid).toArray()[0]?.messages ?? 0;
     if (here + 1 > limits.senderRoomMessages) return 'senderRoomMessages';
     if (room.messages + 1 > limits.roomMessages) return 'roomMessages';
-  } else {
+  }
+  // A new room, or one of theirs that stopped counting when its last message was removed.
+  if (!room || (room.messages === 0 && room.created_by === uid)) {
     const started = store.exec<{ n: number }>('SELECT COUNT(*) AS n FROM rooms WHERE created_by = ? AND archived = 0 AND messages > 0', uid).one().n;
     if (started + 1 > limits.senderRooms) return 'senderRooms';
   }
@@ -191,7 +195,7 @@ export function send(store: Store, uid: string, role: Role, q: RoomSend, limits:
     const before = store.exec<MessageRow>(`${MESSAGE} WHERE sender = ? AND retry_key = ?`, uid, q.retryKey).toArray()[0];
     if (before) {
       // Nothing is compared with a removed message: a conflict would invite posting it again.
-      const same = before.removed || PAYLOAD_FORMS[before.form](q.content) === before.payload;
+      const same = before.removed || PAYLOAD_FORMS[before.form].write(q.content) === before.payload;
       return same ? receipt(before) : fail(ERROR.conflict);
     }
 
@@ -202,7 +206,7 @@ export function send(store: Store, uid: string, role: Role, q: RoomSend, limits:
     if (!room && !files.exists(store, q.subject)) return fail(ERROR.notFound);
     if (q.content.re && !(room && messageAt(store, room.id, q.content.re))) return fail(ERROR.gone, room ? { ...ends(store, room.id) } : {});
 
-    const bytes = byteLength(PAYLOAD_FORMS[PAYLOAD_FORM](q.content));
+    const bytes = byteLength(PAYLOAD_FORMS[PAYLOAD_FORM].write(q.content));
     const limit = overLimit(store, uid, room, bytes, limits);
     if (limit) return fail(ERROR.quotaExceeded, { limit });
 
@@ -249,7 +253,9 @@ export function follow(store: Store, moves: Move[]): Move[] {
   const unmoved: Move[] = [];
   for (const { from, to } of moves) {
     const [low, high] = files.below(from);
-    const rooms = store.exec<RoomRow>(`${ROOM} WHERE is_comments = 1 AND archived = 0 AND (subject = ? OR (subject > ? AND subject < ?)) ORDER BY subject`, from, low, high).toArray();
+    // Two searches of the index: as one condition with OR, SQLite reads every room for each move.
+    const live = `${ROOM} WHERE is_comments = 1 AND archived = 0`;
+    const rooms = store.exec<RoomRow & { subject: string }>(`${live} AND subject = ? UNION ALL ${live} AND subject > ? AND subject < ? ORDER BY subject`, from, low, high).toArray();
     for (const room of rooms) {
       const target = to + room.subject.slice(from.length);
       if (files.exists(store, room.subject) || !files.exists(store, target)) {
@@ -284,8 +290,8 @@ export function info(store: Store, uid: string, q: RoomInfoQuery): Reply {
   const room = commentRoom(store, q.subject);
   if (!room) return ok({ room: null });
   // What can make the room unread for this person: not their own messages, not a removed one, and
-  // not the service's announcements (R-MB-12).
-  const unread = store.exec<Mark>('SELECT position, id FROM room_messages WHERE room_id = ? AND kind = ? AND removed = 0 AND sender <> ? ORDER BY position DESC LIMIT 1', room.id, KIND.message, uid).toArray()[0];
+  // not the service's announcements, which alone have no retry key (R-MB-12).
+  const unread = store.exec<Mark>('SELECT position, id FROM room_messages WHERE room_id = ? AND retry_key IS NOT NULL AND removed = 0 AND sender <> ? ORDER BY position DESC LIMIT 1', room.id, uid).toArray()[0];
   return ok({
     room: { id: room.id, ...ends(store, room.id), unreadHead: unread ? markOf(unread) : null },
     ...(q.checkMark ? { markOk: messageAt(store, room.id, q.checkMark) !== null } : {}),
@@ -293,14 +299,14 @@ export function info(store: Store, uid: string, q: RoomInfoQuery): Reply {
 }
 
 function shown(m: MessageRow, uid: string): RoomMessage {
-  const c = m.payload === null ? null : (JSON.parse(m.payload) as { body: string; loci?: string[]; re?: Mark });
+  const c = m.payload === null ? null : PAYLOAD_FORMS[m.form].read(m.payload);
   return {
     mark: markOf(m),
     sender: m.sender,
     ts: m.ts,
     kind: m.kind,
     body: c?.body ?? '',
-    ...(c?.loci ? { loci: c.loci } : {}),
+    ...(c?.loci.length ? { loci: c.loci } : {}),
     ...(c?.re ? { re: markOf(c.re) } : {}),
     ...(m.removed ? { removed: true as const } : {}),
     ...(m.sender === uid && m.retry_key !== null ? { retryKey: m.retry_key } : {}),

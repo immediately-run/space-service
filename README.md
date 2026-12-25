@@ -104,12 +104,12 @@ Errors are `{ error }` with a status:
 | `error` | Status | Meaning |
 |---|---|---|
 | `forbidden` | 403 | anything ungranted — bad token, no membership, deleted space, absent space — always the identical body |
-| `conflict` | 409 | a `basedOn` was stale; `paths` names them; nothing was written |
+| `conflict` | 409 | a `basedOn` was stale and `paths` names them, or a `retryKey` was used for other content; nothing was written |
 | `boundExceeded` | 413 | a commit over `COMMIT_BOUND` or `MOVES_BOUND`; nothing was written |
 | `invalid` | 400 | a granted caller sent a malformed request |
 | `notFound` | 404 | a granted caller read a path that holds no file, or commented first on a document that is not there |
 | `notShared` | 409 | a comment in a space nobody else can read |
-| `gone` | 410 | a `re` names a mark that no message has any more; `first` and `last` are the marks there are |
+| `gone` | 410 | a `re`, or the mark to remove, names no message any more; `first` and `last` are the marks there are |
 | `tooLarge` | 413 | one message's content is over `MAX_MESSAGE_BYTES`; `limitBytes` says how much fits |
 | `commentsOff` | 403 | the owner does not let this member comment; `who` is the setting |
 | `quotaExceeded` | 429 | a new comment is over the limit named by `limit`; `retryAfter` (seconds) when waiting helps |
@@ -134,6 +134,8 @@ first comment creates. Every member reads it and writes to it, readers included.
   them: keeping two apps of one person apart is the host's part of the key.
 - **Content is compared in a canonical form with a number** (`PAYLOAD_FORMS`). A stored message is
   compared in the form it was stored in, so a form is never edited once merged.
+- **A field that `roomSend` does not know is `invalid`.** Dropping it would lose what a newer caller
+  sent, behind a receipt that says it is stored.
 - **`unreadHead`** is the last message that can make the room unread for the caller: not their own,
   not a removed one, not one of the service's.
 - `retryKey` comes back only on the caller's own messages.
@@ -146,7 +148,8 @@ first comment creates. Every member reads it and writes to it, readers included.
   folder; a commit may carry nothing else, and then takes no `seq` and sends no delta. The comments of
   every document at or below `from` follow if it is gone there and is at the new path. The reply lists
   the others in `unmoved`; some of those never move, so a caller must not repeat a move in a loop.
-  Comments already at the new path are archived: kept and readable by room id, but off the path.
+  A pair whose paths are not in the form of a `subject` refuses the commit, so leave out a file that is
+  stored under any other path; it has no comments. Comments already at the new path are archived: kept and readable by room id, but off the path.
 - **Limits** are `ROOM_LIMITS` (IR-197). They refuse a new message and nothing else: retries, reading,
   removals, membership changes and files go on in a full space. The counts are rows kept in the
   transaction that stores or removes. Removed messages stop counting, except toward `senderTotal`;
@@ -213,7 +216,7 @@ are signed by a real signer with a key made for the run.
 | S-SS-10 | `S-SS-10.moderation.test.ts` | A removal leaves no text in any table and reaches readers who are past it. Only the sender with the right key, or the anchor owner, removes. One member at a limit stops nobody else; a full space still allows everything but new comments. Only the anchor owner sets who may comment. |
 | S-SS-11 | `S-SS-11.moves.test.ts` | Comments survive a save that deletes and creates. They follow a declared move of a document or a folder, in one commit or several; one that stops halfway loses none and can be finished. Arriving where there are comments archives those. A stale commit moves nothing. |
 
-Unit tests: `protocol.test.ts` (both hosts), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
+Unit tests: `protocol.test.ts` (both hosts), `client.test.ts` (the client's comment calls and what it passes on from an error), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
 echo), `queue.test.ts` (per-space queues), `hosts.test.ts` (no scenario runs on one host only),
 and the drill's: `report.test.ts` (the scenario run against the local host with 200 writes, then
 summarized), `mint.test.ts`, `stagingUrl.test.ts`, `costProbe.test.ts`; and `localHost.test.ts` (an absent space is indistinguishable on the feed,

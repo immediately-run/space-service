@@ -21,6 +21,7 @@ export const NODE_ONLY = [
   'test/unit/feedClient.test.ts',
   'test/unit/queue.test.ts',
   'test/unit/hosts.test.ts',
+  'test/unit/client.test.ts',
   'test/unit/localHost.test.ts',
   'test/unit/migrations.test.ts',
   'test/unit/restore.test.ts',

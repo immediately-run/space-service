@@ -3,6 +3,7 @@
 // that the document moved, and no move loses any.
 import { expect, it } from 'vitest';
 import { MOVES_BOUND, ROOM_LIMITS, type Move, type RoomMessage } from '../../src/core/protocol';
+import { follow } from '../../src/core/rooms';
 import { api, hello, newSpace } from '../lib/harness';
 import { withCore } from '#host';
 
@@ -161,6 +162,34 @@ it('S-SS-11: a stale commit moves no comments, and only writers move any', async
   expect([stale.status, stale.body]).toEqual([409, { error: 'conflict', paths: ['/new'] }]);
   expect((await commit({ moves: [move('/doc', '/new')] }, r)).body).toEqual({ error: 'forbidden' });
   expect([await at('/doc'), await at('/new')]).toEqual([['on /doc'], null]);
+});
+
+it('S-SS-11: when comments cannot be moved because of a fault, the files do not change either', async () => {
+  const { spaceId, w, comment, commit, at } = await holding('/doc');
+  await comment('/doc');
+  const body = { changes: [del('/doc'), put('/new')], moves: [move('/doc', '/new')] };
+  await withCore(spaceId, (core) => {
+    core.store.script("CREATE TRIGGER broken BEFORE UPDATE OF subject ON rooms BEGIN SELECT RAISE(ABORT, 'broken'); END");
+    expect(() => core.request('commit', { uid: 'user:w', exp: core.clock.now() + 60_000 }, body)).toThrow('broken');
+    core.store.script('DROP TRIGGER broken');
+  });
+  expect((await api(spaceId, w, 'read', { path: '/new' })).status).toBe(404);
+  expect(await at('/doc')).toEqual(['on /doc']);
+  // Nor was a seq used up.
+  expect((await commit(body)).body).toEqual({ seq: 2, unmoved: [] });
+});
+
+it('S-SS-11: a move does not read every room of the space', async () => {
+  const { spaceId } = await holding('/doc');
+  await withCore(spaceId, (core) => {
+    // The plan of the very statement that `follow` runs.
+    let sql = '';
+    const spy = { ...core.store, exec: ((q: string, ...p: never[]) => ((sql = q), core.store.exec(q, ...p))) as typeof core.store.exec };
+    follow(spy, [move('/old', '/new')]);
+    const plan = core.store.exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, '/old', '/old/', '/old0').toArray().map((r) => r.detail);
+    expect(plan.filter((d) => d.includes('rooms'))).toHaveLength(2);
+    expect(plan.join()).not.toMatch(/SCAN/);
+  });
 });
 
 it('S-SS-11: a commit with moves is one delta, and one with only moves is none', async () => {
