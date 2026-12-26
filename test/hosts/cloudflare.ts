@@ -1,6 +1,6 @@
 // cloudflare.ts — the conformance suite's Cloudflare host: the Worker and its Durable Objects in
 // workerd, through @cloudflare/vitest-plugin.
-import { env, reset as resetStorage, runInDurableObject } from 'cloudflare:test';
+import { abortAllDurableObjects, env, reset as resetStorage, runInDurableObject } from 'cloudflare:test';
 import { exports } from 'cloudflare:workers';
 import type { Space } from '../../src/cloudflare/space';
 import { feedPath } from '../../src/core/http';
@@ -30,6 +30,14 @@ export async function open(spaceId: string): Promise<RawSocket> {
 /** Run `fn` with a space's core, inside its object. */
 export function withCore<T>(spaceId: string, fn: (core: SpaceCore) => T): Promise<T> {
   return runInDurableObject(env.SPACE.get(env.SPACE.idFromName(spaceId)), (o: Space) => fn(o.core));
+}
+
+/** Every object's storage outlasts it, so there is nothing to ask for. */
+export const keepData = (): Promise<void> => Promise.resolve();
+
+/** Stop every object, keeping its storage: the next request starts it again. */
+export function restart(): Promise<void> {
+  return abortAllDurableObjects();
 }
 
 export function reset(): Promise<void> {

@@ -27,12 +27,17 @@ export interface MintOptions {
   key?: SigningKey;
   /** Leave `exp` out altogether. */
   noExp?: boolean;
+  /** Leave `sub` out altogether. */
+  noSub?: boolean;
+  /** Claims beside the ones the platform mints. */
+  claims?: Record<string, unknown>;
 }
 
 /** A token as the platform would mint it, signed with the run's key. */
 export async function mint(uid: string, o: MintOptions = {}): Promise<string> {
   runKey ??= importJWK(JSON.parse(SIGNING_JWK), 'ES256') as Promise<SigningKey>;
-  let jwt = new SignJWT({}).setProtectedHeader({ alg: 'ES256' }).setSubject(uid).setAudience(o.audience ?? AUDIENCE).setIssuedAt(nowSeconds() - 3600);
+  let jwt = new SignJWT(o.claims ?? {}).setProtectedHeader({ alg: 'ES256' }).setAudience(o.audience ?? AUDIENCE).setIssuedAt(nowSeconds() - 3600);
+  if (!o.noSub) jwt = jwt.setSubject(uid);
   if (!o.noExp) jwt = jwt.setExpirationTime(nowSeconds() + (o.expiresIn ?? 600));
   return jwt.sign(o.key ?? (await runKey));
 }

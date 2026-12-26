@@ -1,7 +1,10 @@
 // local.ts — the conformance suite's Node host: the same core on `node:sqlite` behind the
 // per-space queues, served on a real port in this process, with the run's bindings.
+import { mkdtempSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { inject } from 'vitest';
 import { feedPath } from '../../src/core/http';
 import type { SpaceCore } from '../../src/core/space';
@@ -17,17 +20,26 @@ export const SIGNING_JWK: string = config.TEST_SIGNING_JWK;
 /** Local only: the run's signing key as PKCS#8 PEM, the form the drill reads. */
 export const SIGNING_PEM: string = config.TEST_SIGNING_PEM;
 
+const MEMORY = ':memory:';
+let dataDir = MEMORY;
 let host: LocalHost;
 let server: Server;
 let port = 0;
 
-async function fresh(): Promise<void> {
-  host = new LocalHost({ dataDir: ':memory:', config, alarm: 'manual' });
+async function start(): Promise<void> {
+  host = new LocalHost({ dataDir, config, alarm: 'manual' });
   server = serve(host);
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   port = (server.address() as AddressInfo).port;
 }
-await fresh();
+
+async function stop(): Promise<void> {
+  host.stop();
+  server.closeAllConnections();
+  await new Promise((done) => server.close(done));
+}
+
+await start();
 
 /** Local only: where the host under test listens. */
 export const origin = () => `http://127.0.0.1:${port}`;
@@ -57,9 +69,23 @@ export function withCore<T>(spaceId: string, fn: (core: SpaceCore) => T): Promis
   });
 }
 
+/** Begin again with the databases on disk, for a test that calls `restart`. */
+export async function keepData(): Promise<void> {
+  await stop();
+  dataDir = mkdtempSync(join(tmpdir(), 'space-service-'));
+  await start();
+}
+
+/** Stop the host and start another on the same databases: nothing in memory survives. */
+export async function restart(): Promise<void> {
+  if (dataDir === MEMORY) throw new Error('call keepData() before the first space is made');
+  await stop();
+  await start();
+}
+
 export async function reset(): Promise<void> {
-  host.stop();
-  server.closeAllConnections();
-  await new Promise((done) => server.close(done));
-  await fresh();
+  await stop();
+  if (dataDir !== MEMORY) rmSync(dataDir, { recursive: true, force: true });
+  dataDir = MEMORY;
+  await start();
 }
