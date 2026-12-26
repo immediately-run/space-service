@@ -28,7 +28,8 @@ src/core/         runtime-neutral: the whole service
   files.ts          file records, the rev CAS, the atomic commit, the change log
   members.ts        roles, the latch, the tombstone
   rooms.ts          comments on a document: positions, retry keys, reading
-  feed.ts           hello / resume / snapshot, delta fan-out, the revocation push, expiry
+  session.ts        any socket: hello and its deadline, token expiry, pings, closes, who gets a frame
+  feed.ts           a space's feed on top of it: resume / snapshot, deltas, the revocation push
   space.ts          SpaceCore: one space; what both hosts instantiate
   http.ts           routes, bearer token, body, response (Fetch API only)
 src/cloudflare/   the Worker and the `Space` Durable Object — wiring
@@ -217,7 +218,7 @@ are signed by a real signer with a key made for the run.
 | S-SS-11 | `S-SS-11.moves.test.ts` | Comments survive a save that deletes and creates. They follow a declared move of a document or a folder, in one commit or several; one that stops halfway loses none and can be finished. Arriving where there are comments archives those. A stale commit moves nothing. |
 | S-SS-12 | `S-SS-12.bots.test.ts` | A bot can do nothing as itself. A run token is refused like a stranger. A token that also names an agent or a run is its `sub`, so two instances for one person are one sender. A removed member stays refused after a restart; its unspent token works again if it is let back in. |
 
-Unit tests: `protocol.test.ts` (both hosts), `client.test.ts` (the client's comment calls and what it passes on from an error), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
+Unit tests: `protocol.test.ts` and `session.test.ts` (which sockets a frame reaches; both hosts), `client.test.ts` (the client's comment calls and what it passes on from an error), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
 echo), `queue.test.ts` (per-space queues), `hosts.test.ts` (no scenario runs on one host only),
 and the drill's: `report.test.ts` (the scenario run against the local host with 200 writes, then
 summarized), `mint.test.ts`, `stagingUrl.test.ts`, `costProbe.test.ts`; and `localHost.test.ts` (an absent space is indistinguishable on the feed,
