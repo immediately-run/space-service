@@ -22,6 +22,7 @@
     "test/lib",
     "test/setup.ts",
     "test/integration",
-    "test/unit/protocol.test.ts"
+    "test/unit/protocol.test.ts",
+    "test/unit/session.test.ts"
   ]
 }

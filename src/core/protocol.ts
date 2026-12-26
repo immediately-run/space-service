@@ -427,6 +427,13 @@ export function parseRoomRead(body: unknown): RoomReadQuery | null {
 }
 
 // ── The feed: one WebSocket per mounted space ───────────────────────────────────────────────
+//
+// What a socket gets follows one of three delivery contracts (STORE_PORTABILITY_SPEC §5.5.4). A new
+// frame picks one of them and invents none:
+//   logged stream  a snapshot, then every change once and in order, with resume by `seq`: a space's
+//                  files, the only one built so far;
+//   state stream   the whole state on connect, then entries that replace what was there; no log;
+//   notice         a pointer to what changed, never the content, so losing one costs nothing.
 
 export const FRAME = {
   // client → service
@@ -453,7 +460,8 @@ export interface DeltaChange {
   rev: number;
 }
 
-export type ClientFrame = { type: typeof FRAME.hello; token: string; sinceSeq?: number } | { type: typeof FRAME.ping };
+export type HelloFrame = { type: typeof FRAME.hello; token: string; sinceSeq?: number };
+export type ClientFrame = HelloFrame | { type: typeof FRAME.ping };
 
 export type ServerFrame =
   /** The files as of `seq`. `more` marks every frame of a snapshot but its last. */
