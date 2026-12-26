@@ -8,7 +8,7 @@
 import { expect, it } from 'vitest';
 import { CLOSE, FORBIDDEN_FRAME, type RoomMessage } from '../../src/core/protocol';
 import { api, hello, mint, newSpace } from '../lib/harness';
-import { keepData, restart } from '#host';
+import { keepData, restart, withCore } from '#host';
 
 const DOC = '/boards/plan.md';
 const PROGRAM = 'github.com/example/triage#check';
@@ -88,8 +88,12 @@ it('S-SS-12: no agent identity: a member named like an agent is an ordinary writ
   // Told apart by uid alone: the same key is two messages.
   for (const token of tokens) expect((await say(token, 'k', 'hello')).status).toBe(200);
   expect((await messages()).slice(1).map((m) => m.sender)).toEqual(uids);
-  // Nothing holds one to replies: it writes files, and gets their deltas.
+  // Nothing holds one to replies: it writes files, and gets the deltas of everybody's.
+  const feed = await hello(spaceId, tokens[1]);
+  await feed.settle();
+  feed.drain();
   expect((await api(spaceId, tokens[0], 'put', { path: '/anything', data: 1 })).status).toBe(200);
+  expect(await feed.next()).toMatchObject({ type: 'delta', changes: [{ path: '/anything', op: 'put' }] });
 });
 
 it('S-SS-12: a removed member is refused at once, also after a restart, and its unspent token works again if it is let back in', async () => {
@@ -112,7 +116,12 @@ it('S-SS-12: a removed member is refused at once, also after a restart, and its 
     expect((await api(spaceId, other, 'roomRead', { roomId })).status).toBe(200);
   };
   await refused();
+  // A mark in memory, which only a real restart takes away.
+  await withCore(spaceId, (core) => Object.assign(core, { mark: true }));
+  const marked = () => withCore(spaceId, (core) => 'mark' in core);
+  expect(await marked()).toBe(true);
   await restart();
+  expect(await marked()).toBe(false);
   await refused();
 
   // No agent identity: the token carries no generation, so a new admission revives it.
