@@ -5,7 +5,7 @@
 // `request`, `alarm`, `opened` and `closed` are synchronous: one call is one turn, with no point
 // at which another request can run. `message` awaits exactly once — the token's signature check
 // — and decides nothing before it; everything after it is one turn too.
-import { live, verifyToken, type Claims } from './auth';
+import { live, type Claims } from './auth';
 import { migrate } from './db';
 import * as feed from './feed';
 import * as files from './files';
@@ -15,8 +15,6 @@ import * as rooms from './rooms';
 import {
   ERROR,
   FORBIDDEN,
-  FRAME,
-  HEARTBEAT_FRAME,
   MAX_MESSAGE_BYTES,
   OP,
   ROLE,
@@ -25,7 +23,6 @@ import {
   canWrite,
   fail,
   ok,
-  parseClientFrame,
   parseCommit,
   parseRead,
   parseRoomInfo,
@@ -42,6 +39,7 @@ import {
   type RoomLimits,
   type Verb,
 } from './protocol';
+import * as session from './session';
 
 export class SpaceCore {
   /** The core's clock. A test replaces it; nothing else in the core reads time. */
@@ -163,43 +161,25 @@ export class SpaceCore {
 
   /** A feed socket the host just accepted. */
   opened(socket: Socket): void {
-    feed.opened(this.ports, socket);
+    session.opened(this.ports, socket);
   }
 
-  /** A text frame from a feed socket. */
-  async message(socket: Socket, text: unknown): Promise<void> {
-    const frame = parseClientFrame(text);
-    const admitted = () => socket.get()?.uid != null;
-    if (frame?.type === FRAME.ping) {
-      // A host answers pings itself, without waking the core; this is the same answer.
-      try {
-        socket.send(HEARTBEAT_FRAME);
-      } catch {
-        // Gone.
-      }
-      return;
-    }
-    if (!frame) return admitted() ? feed.protocolError(this.ports, socket) : feed.refuse(this.ports, socket);
-    if (admitted()) return feed.protocolError(this.ports, socket);
-
-    const claims = await verifyToken(frame.token, this.ports.config, this.clock.now());
-
-    // One turn from here. The socket may have been admitted, or closed, while the check ran.
-    const a = socket.get();
-    if (!a || a.closed) return;
-    if (a.uid !== null) return feed.protocolError(this.ports, socket);
-    const role = claims && live(claims, this.clock.now()) ? members.roleOf(this.ports.store, claims.uid) : null;
-    if (!claims || !role) return feed.refuse(this.ports, socket);
-    feed.admit(this.ports, socket, claims, role, frame.sinceSeq);
+  /** A text frame from a feed socket. Its hello is accepted from a member, in the role they hold. */
+  message(socket: Socket, text: unknown): Promise<void> {
+    return session.message(this.ports, socket, text, (claims, hello) => {
+      const role = members.roleOf(this.ports.store, claims.uid);
+      if (role) feed.admit(this.ports, socket, claims, role, hello.sinceSeq);
+      return role !== null;
+    });
   }
 
   /** A feed socket closed, from either end. */
   closed(): void {
-    feed.reschedule(this.ports);
+    session.reschedule(this.ports);
   }
 
   /** The wake-up the core asked its Scheduler for. */
   alarm(): void {
-    feed.expire(this.ports);
+    session.expire(this.ports);
   }
 }
