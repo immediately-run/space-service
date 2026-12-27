@@ -7,6 +7,8 @@
 # No key lives in this file. TOKEN_PUBLIC_KEY_PEM is a Worker secret in a deployment and a
 # per-run key in the tests (vitest.config.ts).
 name = "space-service"
+workers_dev = false
+preview_urls = false
 main = "src/cloudflare/worker.ts"
 compatibility_date = "2026-09-01"
 
@@ -29,6 +31,8 @@ TOKEN_AUDIENCE = "space-service"
 
 [env.staging]
 name = "space-service-staging"
+workers_dev = false
+preview_urls = false
 # The one home of the staging route: scripts/staging-url.mjs reads it from here.
 routes = [{ pattern = "space-service-staging.immediately.run/*", zone_name = "immediately.run" }]
 
