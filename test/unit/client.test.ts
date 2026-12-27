@@ -73,6 +73,10 @@ it('makes, manages, lists, declines and writes to a channel', async () => {
     expect(await owner.roomList({ limit: 1 })).toEqual({ ok: true, more: false, channels: [{ id: roomId, name: 'plans', right: 'rw', mayManage: true, revision: 2, audienceRevision: 2, head: sent.mark }] });
     expect(await reader.roomSelf(roomId, { declined: true, revision: 0 })).toEqual({ ok: true, declined: true, revision: 1 });
     expect(await reader.roomList()).toEqual({ ok: true, more: false, channels: [{ id: roomId, name: 'plans' }] });
+    const reply = await owner.channelSend({ roomId, audienceRevision: 2, retryKey: 'k2', body: 'also', re: sent.mark });
+    if (!reply.ok) throw new Error(reply.error);
+    expect(await owner.readRoots(roomId, { limit: 1 })).toMatchObject({ ok: true, roots: [{ mark: sent.mark, summary: { replies: 1 } }], last: sent.mark, more: false });
+    expect(await owner.readThread(roomId, sent.mark)).toMatchObject({ ok: true, root: { mark: sent.mark }, messages: [{ body: 'also', re: sent.mark }], last: reply.mark, more: false });
     expect(await owner.archivedComments()).toEqual({ ok: true, rooms: [], more: false });
   } finally {
     host.stop();

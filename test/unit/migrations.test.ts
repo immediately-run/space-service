@@ -1,12 +1,13 @@
 // migrations.test.ts (Node only) — a space whose database is older than the code: the counts that
-// 0003 starts from are those of the messages already there, 0004 takes no space for Private, and 0005
-// leaves comments as they are.
+// 0003 starts from are those of the messages already there, 0004 takes no space for Private, 0005
+// leaves comments as they are, and 0007 makes each message of a channel a thread.
 import { DatabaseSync } from 'node:sqlite';
 import { expect, it } from 'vitest';
 import { list } from '../../src/core/channels';
 import { migrate } from '../../src/core/db';
 import { create } from '../../src/core/members';
-import { archivedComments } from '../../src/core/rooms';
+import { ROOM_LIMITS, type Mark } from '../../src/core/protocol';
+import { archivedComments, read, readRoots, send } from '../../src/core/rooms';
 import { MIGRATIONS } from '../../src/migrations/index';
 import { sqliteStore } from '../../src/local/store';
 
@@ -90,4 +91,51 @@ it('0006 preserves the purpose recorded by trusted provisioning', () => {
     expect(list(store, 'o', { after: '', limit: 50 }, new Set(['read'])).body).toEqual({ error: 'notShared' });
     expect(() => store.exec("UPDATE space SET purpose = 'ordinary'").toArray()).toThrow();
   }
+});
+
+it('0007 makes every message of an older channel a thread of its own, and leaves comments alone', () => {
+  const store = databaseAt(6);
+  store.script(`
+    INSERT INTO space (id, owner, deleted, seq, kind) VALUES (1, 'o', 0, 0, 'shared');
+    INSERT INTO members (uid, role) VALUES ('o', 'owner');
+    INSERT INTO rooms (id, is_comments, created_by, name, create_key, create_name) VALUES ('c', 0, 'o', 'c', 'c', 'c');
+    INSERT INTO rooms (id, subject, is_comments, created_by) VALUES ('d', '/d', 1, 'o');
+    INSERT INTO room_grants (room_id, grantee, mode) VALUES ('c', 'member:o', 'rw'), ('d', 'space', 'rw');
+  `);
+  // As 0006's core wrote them: a message, one that was removed since, and the announcement of that.
+  const add = (room: string, position: number, key: string | null, form: number, payload: string | null) => {
+    store.exec('INSERT INTO room_messages (room_id, position, id, sender, ts, retry_key, kind, form, payload, removed) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)', room, position, `${room}${position}`, 'o', key, key ? 'message' : 'removed', form, payload, payload ? 0 : 1).toArray();
+    store.exec('UPDATE rooms SET head = ? WHERE id = ?', position, room).toArray();
+  };
+  add('c', 1, 'k1', 2, '{"audience":1,"body":"one"}');
+  add('c', 2, 'k2', 2, null);
+  add('c', 3, null, 1, '{"body":"Message removed","re":{"id":"c2","position":2}}');
+  add('d', 1, 'k3', 1, '{"body":"first"}');
+  add('d', 2, 'k4', 1, '{"body":"second","re":{"id":"d1","position":1}}');
+  const on = new Set(['read', 'send'] as const);
+  const raw = (roomId: string) => read(store, 'o', { roomId, limit: 100 }, on).body;
+  migrate(store);
+
+  const none = { replies: 0, last: null, repliers: [] };
+  expect(readRoots(store, 'o', { roomId: 'c', limit: 100 }, on).body).toMatchObject({ roots: [{ body: 'one', summary: none }, { removed: true, summary: none }], last: { position: 2, id: 'c2' }, more: false });
+  expect(raw('c').messages).toHaveLength(3);
+  expect(raw('d').messages).toMatchObject([{ body: 'first' }, { body: 'second', re: { position: 1, id: 'd1' } }]);
+  expect(store.exec("SELECT COUNT(*) AS n FROM room_messages WHERE room_id = 'd' AND thread_root IS NOT NULL").one()).toEqual({ n: 0 });
+
+  // A retry finds what the older core stored, and is not taken for it once it answers something.
+  const one: Mark = { position: 1, id: 'c1' };
+  const say = (retryKey: string, body: string, re: Mark | null) => send(store, 'o', 'owner', { roomId: 'c', retryKey, content: { body, loci: [], re, audience: 1 } }, ROOM_LIMITS, on, 2).body;
+  expect(say('k1', 'one', null)).toEqual({ roomId: 'c', mark: one });
+  expect(say('k1', 'one', one)).toEqual({ error: 'conflict' });
+  store.script("INSERT INTO room_space (id, messages, bytes) SELECT 1, 0, 0 WHERE NOT EXISTS (SELECT 1 FROM room_space)");
+  expect(say('k5', 'a reply', one)).toEqual({ roomId: 'c', mark: { position: 4, id: expect.any(String) } });
+  expect(readRoots(store, 'o', { roomId: 'c', limit: 1 }, on).body).toMatchObject({ roots: [{ summary: { replies: 1, repliers: ['o'] } }], more: true });
+
+  // The second gate: what the core never writes cannot be written.
+  const insert = (room: string, position: number, kind: string, root: number | null) => () => store.exec("INSERT INTO room_messages (room_id, position, id, sender, ts, retry_key, kind, form, payload, thread_root) VALUES (?, ?, 'x', 'o', 1, 'x', ?, 3, '{}', ?)", room, position, kind, root).toArray();
+  expect(insert('c', 5, 'message', null)).toThrow('only there');
+  expect(insert('d', 3, 'message', 3)).toThrow('only there');
+  for (const root of [3, 4, 9]) expect(insert('c', 5, 'message', root)).toThrow('starts at a message');
+  expect(insert('c', 5, 'edit', 5)).toThrow('starts at a message');
+  expect(() => store.exec("UPDATE room_messages SET thread_root = 2 WHERE room_id = 'c' AND position = 4").toArray()).toThrow('stays in its thread');
 });

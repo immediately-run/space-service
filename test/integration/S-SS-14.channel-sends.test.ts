@@ -105,7 +105,7 @@ it('S-SS-14: a field the service has no check for is refused, and so is another 
   const { spaceId, id, w, send, texts } = await channel();
   const mark = (await send(w, 'one')).body.mark;
   const ok = { roomId: id, audienceRevision: 1, retryKey: 'k', body: 'x' };
-  for (const more of [{ re: mark }, { re: null }, { ask: { agentId: 'a' } }, { confirmation: 'c' }, { loci: ['a'] }, { subject: DOC }, { sender: 'user:owner' }, { kind: 'removed' }, { audienceRevision: undefined }, { audienceRevision: -1 }, { audienceRevision: '1' }, { retryKey: '' }, { body: '' }, { body: '\ud800' }, { roomId: null }, { roomId: '' }]) {
+  for (const more of [{ re: mark.position }, { re: { ...mark, root: 1 } }, { root: mark }, { ask: { agentId: 'a' } }, { confirmation: 'c' }, { loci: ['a'] }, { subject: DOC }, { sender: 'user:owner' }, { kind: 'removed' }, { audienceRevision: undefined }, { audienceRevision: -1 }, { audienceRevision: '1' }, { retryKey: '' }, { body: '' }, { body: '\ud800' }, { roomId: null }, { roomId: '' }]) {
     expect((await api(spaceId, w, 'roomSend', { ...ok, ...more })).body, JSON.stringify(more)).toEqual({ error: 'invalid' });
   }
   expect((await api(spaceId, w, 'roomSend', { subject: DOC, retryKey: 'k', body: 'x', audienceRevision: 1 })).body).toEqual({ error: 'invalid' });

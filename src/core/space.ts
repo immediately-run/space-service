@@ -29,6 +29,8 @@ import {
   parseCommit,
   parseCreate,
   parseRead,
+  parseReadRoots,
+  parseReadThread,
   parseRoomCreate,
   parseRoomId,
   parseRoomInfo,
@@ -152,6 +154,14 @@ export class SpaceCore {
       case VERB.roomRead: {
         const q = parseRoomRead(body);
         return q ? rooms.read(store, claims.uid, q, this.channels) : fail(ERROR.invalid);
+      }
+      case VERB.readRoots: {
+        const q = parseReadRoots(body);
+        return q ? rooms.readRoots(store, claims.uid, q, this.channels) : fail(ERROR.invalid);
+      }
+      case VERB.readThread: {
+        const q = parseReadThread(body);
+        return q ? rooms.readThread(store, claims.uid, q, this.channels) : fail(ERROR.invalid);
       }
       case VERB.roomRemove: {
         const q = parseRoomRemove(body);
