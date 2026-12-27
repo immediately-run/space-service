@@ -39,7 +39,8 @@ interface ChannelRecord {
 }
 
 const CHANNEL = 'SELECT id, name, created_by, create_name, archived, revision, audience FROM rooms WHERE is_comments = 0';
-const channelById = (store: Store, id: string): ChannelRecord | null => store.exec<ChannelRecord>(`${CHANNEL} AND id = ?`, id).toArray()[0] ?? null;
+const channelById = (store: Store, id: string): ChannelRecord | null =>
+  members.isOrdinaryShared(store) ? store.exec<ChannelRecord>(`${CHANNEL} AND id = ?`, id).toArray()[0] ?? null : null;
 
 const mayManage = (store: Store, channel: ChannelRecord, uid: string): boolean => channel.created_by === uid || isAnchor(store, uid);
 
@@ -49,8 +50,8 @@ const setGrant = (store: Store, roomId: string, grantee: string, right: string):
 /** Make a channel that its creator alone can read, once for each key (R-TC-2). */
 export function create(store: Store, uid: string, q: RoomCreate, limits: RoomLimits, on: ReadonlySet<ChannelPart>, now: number): Reply {
   return store.transaction(() => {
-    if (!members.isShared(store)) return fail(ERROR.notShared);
-    const wait = overRate(store, uid, 'senderRate', limits, now);
+    if (!members.isOrdinaryShared(store)) return fail(ERROR.notShared);
+    const wait = overRate(store, uid, 'createRate', limits, now);
     if (wait) return wait;
 
     const before = store.exec<ChannelRecord>(`${CHANNEL} AND created_by = ? AND create_key = ?`, uid, q.createKey).toArray()[0];
@@ -150,7 +151,7 @@ export function manage(store: Store, uid: string, q: RoomManage, limits: RoomLim
     if (todo.some((step) => step.gives)) {
       if (!on.has(CHANNEL_PART.send)) return SWITCHED_OFF;
       if (change.op === 'grant' && change.to !== 'everyone') {
-        const named = new Set([...namedGrants(store, channel.id).map((g) => g.uid), ...change.to].filter((name) => !isAnchor(store, name)));
+        const named = new Set([...namedGrants(store, channel.id).map((g) => g.uid), ...change.to]);
         if (named.size > limits.channelGrants) return fail(ERROR.quotaExceeded, { limit: 'channelGrants' });
       }
       const wait = overRate(store, uid, 'changeRate', limits, now);
@@ -227,13 +228,13 @@ export function self(store: Store, uid: string, q: RoomSelf, limits: RoomLimits,
  * `spaceChannels`, so one page may look at all of them.
  */
 export function list(store: Store, uid: string, q: RoomPageQuery, on: ReadonlySet<ChannelPart>): Reply {
-  if (!members.isShared(store)) return fail(ERROR.notShared);
+  if (!members.isOrdinaryShared(store)) return fail(ERROR.notShared);
   if (!on.has(CHANNEL_PART.read)) return SWITCHED_OFF;
   const rows = store.exec<ChannelRecord>(`${CHANNEL} AND id > ? ORDER BY id`, q.after).toArray().flatMap((channel): ChannelRow[] => {
     const { id, name } = channel;
     const right = rightOf(store, channel, uid);
     if (!right) return channel.archived ? [] : [{ id, name }];
-    return [{ id, name, right, mayManage: mayManage(store, channel, uid), audienceRevision: channel.audience, head: ends(store, id).last ?? null, ...(channel.archived ? { archived: true as const } : {}) }];
+    return [{ id, name, right, mayManage: mayManage(store, channel, uid), revision: channel.revision, audienceRevision: channel.audience, head: ends(store, id).last ?? null, ...(channel.archived ? { archived: true as const } : {}) }];
   });
   return ok({ channels: rows.slice(0, q.limit), more: rows.length > q.limit });
 }

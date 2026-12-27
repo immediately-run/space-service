@@ -5,6 +5,7 @@ import rooms from './0002_rooms.sql';
 import roomLimits from './0003_room_limits.sql';
 import spaceKind from './0004_space_kind.sql';
 import channels from './0005_channels.sql';
+import boundaries from './0006_channel_boundaries.sql';
 
 export const MIGRATIONS: { version: number; sql: string }[] = [
   { version: 1, sql: init },
@@ -12,4 +13,5 @@ export const MIGRATIONS: { version: number; sql: string }[] = [
   { version: 3, sql: roomLimits },
   { version: 4, sql: spaceKind },
   { version: 5, sql: channels },
+  { version: 6, sql: boundaries },
 ];

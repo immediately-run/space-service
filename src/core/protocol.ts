@@ -34,6 +34,8 @@ export const ROOM_READ_BYTES = 1024 * 1024;
 export const ROOM_LIMITS = {
   /** One sender's `roomSend` requests in RATE_WINDOW_MS, retries included. */
   senderRate: 30,
+  /** One member's roomCreate requests per window, retries included. */
+  createRate: 30,
   /** One sender in one room: far below `roomMessages`, so nobody can close a document's comments. */
   senderRoomMessages: 500,
   senderMessages: 5_000,
@@ -48,7 +50,7 @@ export const ROOM_LIMITS = {
   /** Channels, the archived and the empty ones included (THREADED_CHAT_SPEC §2). */
   spaceChannels: 100,
   creatorChannels: 20,
-  /** People granted one channel by name, besides the anchor owner. */
+  /** Every explicit named grant counts, including one to the anchor owner. */
   channelGrants: 100,
   /** One person's changes to channels in RATE_WINDOW_MS; one that only takes a right away is free. */
   changeRate: 10,
@@ -86,6 +88,7 @@ export const canWrite = (role: Role): boolean => role !== ROLE.reader;
 
 /** `personal` is Private: only the anchor owner is in the space. A Shared space stays Shared. */
 export const SPACE_KIND = { personal: 'personal', shared: 'shared' } as const;
+export type SpacePurpose = 'ordinary' | 'contact' | 'proposal';
 export type SpaceKind = (typeof SPACE_KIND)[keyof typeof SPACE_KIND];
 
 // ── Errors ──────────────────────────────────────────────────────────────────────────────────
@@ -201,7 +204,7 @@ const wellFormed = (s: string): boolean => {
   }
 };
 const isPath = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && !x.includes('\0') && byteLength(x) <= MAX_PATH_BYTES && wellFormed(x);
-const isUid = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && x.length <= MAX_UID_LENGTH && wellFormed(x);
+export const isUid = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && x.length <= MAX_UID_LENGTH && !x.includes('\0') && wellFormed(x);
 
 /** `opId` is optional: undefined when absent, null when malformed. */
 function opIdOf(body: Record<string, unknown>): string | undefined | null {
@@ -291,7 +294,7 @@ export function parseRead(body: unknown): { path: string } | null {
 
 /** A `create` body. The kind is never guessed. */
 export function parseCreate(body: unknown): { kind: SpaceKind } | null {
-  return isObject(body) && typeof body.kind === 'string' && Object.hasOwn(SPACE_KIND, body.kind) ? { kind: body.kind as SpaceKind } : null;
+  return isObject(body) && onlyFields(body, 'kind') && typeof body.kind === 'string' && Object.hasOwn(SPACE_KIND, body.kind) ? { kind: body.kind as SpaceKind } : null;
 }
 
 export function parseSetRole(body: unknown): { uid: string; role: Role } | null {
@@ -393,7 +396,7 @@ const isToken = (x: unknown, max: number): x is string => typeof x === 'string' 
 const isRoomId = (x: unknown): x is string => isToken(x, 64);
 
 function parseMark(x: unknown): Mark | null {
-  return isObject(x) && isSeq(x.position) && x.position > 0 && isToken(x.id, 64) ? { position: x.position, id: x.id } : null;
+  return isObject(x) && onlyFields(x, 'position', 'id') && isSeq(x.position) && x.position > 0 && isToken(x.id, 64) ? { position: x.position, id: x.id } : null;
 }
 
 export interface RoomInfoQuery {
@@ -447,7 +450,7 @@ export interface RoomRemoval {
 }
 
 export function parseRoomRemove(body: unknown): RoomRemoval | null {
-  if (!isObject(body) || !isRoomId(body.roomId)) return null;
+  if (!isObject(body) || !onlyFields(body, 'roomId', 'mark', 'retryKey') || !isRoomId(body.roomId)) return null;
   const mark = parseMark(body.mark);
   if (!mark) return null;
   if (body.retryKey === undefined) return { roomId: body.roomId, mark };
@@ -468,7 +471,7 @@ export interface RoomReadQuery {
 }
 
 export function parseRoomRead(body: unknown): RoomReadQuery | null {
-  if (!isObject(body) || !isRoomId(body.roomId) || (body.after !== undefined && body.at !== undefined)) return null;
+  if (!isObject(body) || !onlyFields(body, 'roomId', 'after', 'at', 'limit') || !isRoomId(body.roomId) || (body.after !== undefined && body.at !== undefined)) return null;
   const limit = body.limit ?? ROOM_READ_LIMIT;
   if (!isSeq(limit) || limit < 1 || limit > ROOM_READ_LIMIT) return null;
   const q: RoomReadQuery = { roomId: body.roomId, limit };
@@ -511,6 +514,7 @@ export interface ChannelRow {
   name: string;
   right?: Right;
   mayManage?: boolean;
+  revision?: number;
   audienceRevision?: number;
   /** The last message's mark; null for an empty channel. */
   head?: Mark | null;

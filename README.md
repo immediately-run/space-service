@@ -179,12 +179,16 @@ first comment creates. Every member reads it and writes to it, readers included.
 `THREADED_CHAT_SPEC` §2 is the design (IR-334). A channel is a room with a name that is about no
 document. Its messages are stored, read and removed as comments are, with the same verbs.
 
+- **Only ordinary Shared spaces have channels.** Trusted provisioning records contact or proposal
+  purpose at creation. The mark survives acceptance and membership changes. Public `create` accepts
+  only `kind`. Migration 0006 treats spaces predating special-purpose provisioning as ordinary.
 - **What a member may do** is their strongest grant (their own, or the one to everyone), lowered by a
   restriction on them, and nothing while they decline the channel. The anchor owner reads every
   channel, and nobody restricts them; to write they need a grant. A co-owner gets nothing for being
   one, and the right to write files gives nothing here. `rights.ts` decides this for every verb.
 - **A new channel is its creator's alone**, plus the anchor owner. The creator manages it while they are a
-  member, whether or not they can read it. Every member can see its id and name.
+  member, whether or not they can read it. Every member can see its id and name while it is open. Readers also
+  see the management `revision` and the separate `audienceRevision` in `roomList`.
 - **`change`** is one of `{ op: 'rename', name }`, `{ op: 'grant', to, right: 'r' | 'rw' }`,
   `{ op: 'withdraw', from }`, `{ op: 'restrict', uids, ceiling: 'r' | 'none' }`, `{ op: 'unrestrict', uids }`
   and `{ op: 'archive' }`. `to` and `from` are `'everyone'` (whoever joins later included) or up to
@@ -201,7 +205,9 @@ document. Its messages are stored, read and removed as comments are, with the sa
   compared, and with the same bytes for an id that no channel has. A member who declined is still among the
   readers, with nothing that says so.
 - **An archived channel** is read and cleaned, never written or opened again. Whoever cannot read it is not told of it.
-- **Limits** are in `ROOM_LIMITS` too. Empty and archived channels count. A person makes ten changes a minute, in
+- **Limits** are in `ROOM_LIMITS` too. Empty and archived channels count. Each explicit named grant
+  counts, even one to the anchor owner. Channel creation has its own rate of 30 requests per minute,
+  including retries. A person makes ten changes a minute, in
   all channels and with `roomSelf` together. One that only takes a right away, archives or declines is never refused for this, and does not count.
 - **`read` and `send` are switched on apart from each other.** `send` covers whatever adds something: a
   message, a channel, a change that gives. With both off, receipts of stored messages, removals, `roomAdminInfo`,
@@ -273,6 +279,7 @@ are signed by a real signer with a key made for the run.
 | S-SS-12 | `S-SS-12.bots.test.ts` | A bot can do nothing as itself. A run token is refused like a stranger. A token that also names an agent or a run is its `sub`, so two instances for one person are one sender. A removed member stays refused after a restart; its unspent token works again if it is let back in. |
 | S-SS-13 | `S-SS-13.channels.test.ts` | A new channel is its creator's and the anchor owner's; everybody else sees a name and gets the `forbidden` of a channel there is none of. One key makes one channel, also at once and after a rename. A change is for all it names or nobody. A restriction and a person's own no outlive leaving and coming back; a grant does not. Only what gives is limited or switched off. |
 | S-SS-14 | `S-SS-14.channel-sends.test.ts` | A message for the readers there were is not stored for more until it is sent again with the new audience; one stored before gets its receipt. One key is one message across comments and channels. At a limit, or switched off, everything but new messages goes on. The anchor owner finds and removes archived comments. |
+| S-SS-15 | `S-SS-15.channel-boundaries.test.ts` | Permanent purpose marks block channel access after a join. Invalid identities, wire bytes, extra fields and cross-form receipts fail. Creation has its own rate. Readers see both revisions. |
 
 Unit tests: `protocol.test.ts` and `session.test.ts` (which sockets a frame reaches; both hosts), `client.test.ts` (the client's comment and channel calls and what it passes on from an error), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
 echo), `queue.test.ts` (per-space queues), `hosts.test.ts` (no scenario runs on one host only),

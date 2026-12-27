@@ -17,9 +17,9 @@ it('S-SS-13: a new channel is its creator’s and the anchor owner’s; everybod
   // Not a co-owner, not a reader: an id and a name, and not one field more.
   for (const token of [co, r]) expect(await list(token)).toEqual([{ id, name: 'release' }]);
   const head = { position: 1, id: expect.any(String) };
-  expect(await list(w)).toEqual([{ id, name: 'release', right: 'rw', mayManage: true, audienceRevision: 1, head }]);
+  expect(await list(w)).toEqual([{ id, name: 'release', right: 'rw', mayManage: true, revision: 1, audienceRevision: 1, head }]);
   // The anchor owner reads and manages without a grant, and does not write.
-  expect(await list(owner)).toEqual([{ id, name: 'release', right: 'r', mayManage: true, audienceRevision: 1, head }]);
+  expect(await list(owner)).toEqual([{ id, name: 'release', right: 'r', mayManage: true, revision: 1, audienceRevision: 1, head }]);
   expect((await send(owner, 'from the owner')).text).toBe(FORBIDDEN);
 
   // Without the right to read, each answer is that of a channel there is none of.
@@ -122,9 +122,10 @@ it('S-SS-13: one change is for everybody it names or for nobody, and is made on 
   expect((await manage(w, { op: 'grant', to: uids('w', ...crowd), right: 'r' })).body).toEqual({ revision: 2 });
   expect(await audience()).toBe(2);
   expect((await settings(w)).body.grants).toHaveLength(100);
-  // One more is too many. The anchor owner is not counted, and who is there already can be changed.
+  // One more is too many. An explicit grant to the anchor owner counts. An existing grant can still change.
   expect((await manage(owner, { op: 'grant', to: uids('r'), right: 'r' })).body).toEqual({ error: 'quotaExceeded', limit: 'channelGrants' });
-  expect((await manage(owner, { op: 'grant', to: uids('owner', 'w'), right: 'rw' })).body).toEqual({ revision: 3 });
+  expect((await manage(owner, { op: 'grant', to: uids('owner', 'w'), right: 'rw' })).body).toEqual({ error: 'quotaExceeded', limit: 'channelGrants' });
+  expect((await manage(owner, { op: 'grant', to: uids('w'), right: 'rw' })).body).toEqual({ revision: 3 });
   expect(await audience()).toBe(2);
 
   // Decided on settings that have changed since: read them again.
@@ -364,12 +365,12 @@ it('S-SS-13: changes that give are limited by the minute; taking away, archiving
   expect((await decline(r, false)).status).toBe(200);
   await setClock(spaceId, NOW + RATE_WINDOW_MS);
   expect((await manage(w, { op: 'rename', name: 'h' })).status).toBe(200);
-  // Making a channel counts as a send does, also when it finds one that is there.
+  // Creation retries count against the separate creation rate.
   await withCore(spaceId, (core) => {
-    core.limits = { ...core.limits, senderRate: 1 };
+    core.limits = { ...core.limits, createRate: 1 };
   });
   expect((await create(w, 'other')).status).toBe(200);
-  expect((await create(w, 'other')).body).toMatchObject({ error: 'quotaExceeded', limit: 'senderRate' });
+  expect((await create(w, 'other')).body).toMatchObject({ error: 'quotaExceeded', limit: 'createRate' });
   expect((await api(spaceId, owner, 'roomAdminInfo', { roomId: id })).body.name).toBe('h');
 });
 

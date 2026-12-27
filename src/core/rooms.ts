@@ -78,7 +78,10 @@ function commentRoom(store: Store, subject: string): RoomRow | null {
   return store.exec<RoomRow>(`${ROOM} WHERE subject = ? AND is_comments = 1 AND archived = 0`, subject).toArray()[0] ?? null;
 }
 
-const roomById = (store: Store, roomId: string): RoomRow | null => store.exec<RoomRow>(`${ROOM} WHERE id = ?`, roomId).toArray()[0] ?? null;
+function roomById(store: Store, roomId: string): RoomRow | null {
+  const room = store.exec<RoomRow>(`${ROOM} WHERE id = ?`, roomId).toArray()[0];
+  return room && (room.is_comments || members.isOrdinaryShared(store)) ? room : null;
+}
 
 /** A room this member may read, or null: an absent room and an ungranted one are one answer (P7). */
 function readableRoom(store: Store, roomId: string, uid: string): RoomRow | null {
@@ -137,8 +140,8 @@ const NO_SENDER: SenderRow = { messages: 0, bytes: 0, total: 0 };
 const senderRow = (store: Store, uid: string): SenderRow => store.exec<SenderRow>('SELECT messages, bytes, total FROM room_senders WHERE sender = ?', uid).toArray()[0] ?? NO_SENDER;
 const spaceUse = (store: Store) => store.exec<{ comments: Who; messages: number; bytes: number }>('SELECT comments, messages, bytes FROM room_space').one();
 
-/** The two things that are counted by the minute, each with its own columns. */
-const RATES = { senderRate: ['window_start', 'sends'], changeRate: ['change_start', 'changes'] } as const;
+/** Each request rate has its own counter and window. */
+const RATES = { senderRate: ['window_start', 'sends'], createRate: ['create_start', 'creates'], changeRate: ['change_start', 'changes'] } as const;
 
 /** Count one more request of this kind, or answer how long to wait. A refused one is not counted. */
 export function overRate(store: Store, uid: string, limit: keyof typeof RATES, limits: RoomLimits, now: number): Reply | null {
@@ -249,7 +252,7 @@ export function send(store: Store, uid: string, role: Role, q: RoomSend, limits:
       const room = readableRoom(store, before.room_id, uid);
       if (!room) return FORBIDDEN;
       // A document may have been renamed since, so any path is the same place. A channel is not.
-      const here = 'roomId' in q ? q.roomId === room.id : room.is_comments === 1;
+      const here = 'roomId' in q ? room.is_comments === 0 && q.roomId === room.id : room.is_comments === 1;
       // Nothing is compared with a removed message: a conflict would invite posting it again.
       const same = here && (before.removed || PAYLOAD_FORMS[before.form].write(q.content) === before.payload);
       return same ? receipt(before) : fail(ERROR.conflict);

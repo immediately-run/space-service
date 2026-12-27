@@ -13,7 +13,7 @@ export async function channel(limits: Partial<RoomLimits> = {}) {
   const { spaceId } = s;
   for (const [name, role] of [['co', 'owner'], ['w', 'writer'], ['r', 'reader'], ['r2', 'reader']]) await api(spaceId, s.owner, 'setRole', { uid: `user:${name}`, role });
   await withCore(spaceId, (core) => {
-    core.limits = { ...ROOM_LIMITS, senderRate: 1000, changeRate: 1000, ...limits };
+    core.limits = { ...ROOM_LIMITS, senderRate: 1000, createRate: 1000, changeRate: 1000, ...limits };
   });
   const create = (token: string, createKey: string, name = createKey) => api(spaceId, token, 'roomCreate', { createKey, name });
   const id = (await create(s.w, 'release')).body.roomId as string;

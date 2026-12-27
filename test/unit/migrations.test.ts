@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { expect, it } from 'vitest';
 import { list } from '../../src/core/channels';
 import { migrate } from '../../src/core/db';
+import { create } from '../../src/core/members';
 import { archivedComments } from '../../src/core/rooms';
 import { MIGRATIONS } from '../../src/migrations/index';
 import { sqliteStore } from '../../src/local/store';
@@ -57,7 +58,7 @@ it('0004 makes every older space Shared, keeps its members and its tombstone, an
     const before = members();
     migrate(store);
     // `ever_shared` is gone: there is one answer to whether a space is Shared.
-    expect(store.exec('SELECT * FROM space').toArray()).toEqual([{ id: 1, owner: 'o', deleted, seq: 7, kind: 'shared' }]);
+    expect(store.exec('SELECT * FROM space').toArray()).toEqual([{ id: 1, owner: 'o', deleted, seq: 7, kind: 'shared', purpose: 'ordinary' }]);
     expect(members()).toEqual(before);
   }
 });
@@ -79,4 +80,14 @@ it('0005 leaves the comments of an older space as they are, archived ones too', 
   const page = { after: '', limit: 50 };
   expect(list(store, 'u', page, new Set(['read'])).body).toEqual({ channels: [], more: false });
   expect(archivedComments(store, page).body).toEqual({ rooms: [{ id: 'b', subject: '/b', messages: 0, head: null }], more: false });
+});
+
+it('0006 preserves the purpose recorded by trusted provisioning', () => {
+  for (const purpose of ['contact', 'proposal'] as const) {
+    const store = databaseAt(6);
+    expect(create(store, 'o', 'shared', purpose)).toBe(true);
+    expect(store.exec('SELECT purpose FROM space').one()).toEqual({ purpose });
+    expect(list(store, 'o', { after: '', limit: 50 }, new Set(['read'])).body).toEqual({ error: 'notShared' });
+    expect(() => store.exec("UPDATE space SET purpose = 'ordinary'").toArray()).toThrow();
+  }
 });
