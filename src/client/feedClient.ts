@@ -70,6 +70,7 @@ export class FeedClient {
   role: Role | null = null;
   /** Null until the current socket negotiates rooms; never itself a room grant. */
   roomAccess: RoomFeedAccess | null = null;
+  /** Advances on invalidation even when no room access listener is registered. */
   roomAccessGeneration = 0;
   /** When the last frame arrived (or when the client started), by its Clock. */
   lastFrameAt = 0;
@@ -142,7 +143,8 @@ export class FeedClient {
   private invalidateRooms(): void {
     this.cancelRoomFlush();
     this.hintedRooms.clear();
-    this.opts.events.roomAccessChanged?.(++this.roomAccessGeneration);
+    const generation = ++this.roomAccessGeneration;
+    this.opts.events.roomAccessChanged?.(generation);
   }
 
   private clearRoomAccess(): void {

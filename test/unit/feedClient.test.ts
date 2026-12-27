@@ -219,6 +219,36 @@ it('coalesces room hints, refreshes after loss without touching seq, and drops s
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it('advances the access generation without a roomAccessChanged listener', async () => {
+  const roomRefresh = vi.fn();
+  const client = make({ events: { ...events, roomRefresh } });
+  const access = accessFrame('writer', 0, { rooms: ROOMS_VERSION });
+  client.start();
+  const socket = await opened();
+  socket.frame(access);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(roomRefresh.mock.calls).toEqual([[0, []]]);
+
+  socket.frame(ROOMS_CHANGED_FRAME);
+  expect(client.roomAccessGeneration).toBe(1);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(roomRefresh.mock.calls.at(-1)).toEqual([1, []]);
+
+  socket.emit('close');
+  expect(client.roomAccessGeneration).toBe(2);
+  await vi.advanceTimersByTimeAsync(250);
+  const resumed = await opened();
+  resumed.frame(access);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(roomRefresh.mock.calls.at(-1)).toEqual([2, []]);
+
+  resumed.frame(accessFrame('reader', 0));
+  expect(client.roomAccessGeneration).toBe(3);
+  resumed.emit('close');
+  expect(client.roomAccessGeneration).toBe(3);
+  client.stop();
+});
+
 it('does not enable room refresh on a legacy service or on the final access frame of a downgrade', async () => {
   const roomRefresh = vi.fn();
   const client = make({ events: { ...events, roomRefresh } });

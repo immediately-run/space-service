@@ -305,7 +305,8 @@ are signed by a real signer with a key made for the run.
 | S-SS-17 | `S-SS-17.room-notices.test.ts` | Only negotiated, current readers get room pointers. A room access loss invalidates just the affected sockets, including after Cloudflare eviction. A missed last hint is recoverable from the head and the room's own mark; reconnect replays files only. Legacy files and comments still work. |
 
 Unit tests: `protocol.test.ts` and `session.test.ts` (which sockets a frame reaches; both hosts), `client.test.ts` (the client's comment and channel calls and what it passes on from an error), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
-echo), `queue.test.ts` (per-space queues), `hosts.test.ts` (no scenario runs on one host only),
+echo, room-hint coalescing, the 30 s fallback, access-generation invalidation and legacy/downgrade handling),
+`queue.test.ts` (per-space queues), `hosts.test.ts` (no scenario runs on one host only),
 and the drill's: `report.test.ts` (the scenario run against the local host with 200 writes, then
 summarized), `mint.test.ts`, `stagingUrl.test.ts`, `costProbe.test.ts`; and `localHost.test.ts` (an absent space is indistinguishable on the feed,
 case-safe file names, databases open only while in use).
