@@ -203,7 +203,8 @@ it('S-SS-14: a channel takes no seq and sends no frame, and holds after a restar
 });
 
 it('S-SS-14: the anchor owner alone finds the comments that a move put away, and removes them', async () => {
-  const { spaceId, owner, co, w, r } = await channel({ spaceMessages: 4 });
+  const { spaceId, owner, co, w, r, manage } = await channel({ spaceMessages: 4 });
+  await manage(w, { op: 'archive' });
   const docs = ['/a', '/b', '/c'];
   await api(spaceId, owner, 'commit', { changes: [...docs, '/live'].map((path) => ({ op: 'put', path, data: 1 })) });
   const say = (subject: string) => api(spaceId, r, 'roomSend', { subject, retryKey: subject, body: 'x' });

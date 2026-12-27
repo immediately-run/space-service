@@ -24,7 +24,7 @@ it('S-SS-13: a new channel is its creator’s and the anchor owner’s; everybod
 
   // Without the right to read, each answer is that of a channel there is none of.
   for (const token of [co, r]) {
-    for (const [verb, more] of [['roomRead', {}], ['roomReaders', {}], ['roomAdminInfo', {}], ['roomRemove', { mark: { position: 1, id: 'a' } }], ['roomSend', { retryKey: 'k', body: 'x', audienceRevision: 1 }], ['roomManage', { revision: 1, change: { op: 'archive' } }]] as const) {
+    for (const [verb, more] of [['roomRead', {}], ['roomReaders', {}], ['roomAdminInfo', {}], ['roomRemove', { mark: { position: 1, id: 'a' } }], ['roomSend', { retryKey: 'k', body: 'x', audienceRevision: 1 }], ['roomManage', { revision: 1, change: { op: 'archive' } }], ['roomManage', { revision: 9, change: { op: 'archive' } }]] as const) {
       const [there, nowhere] = [await api(spaceId, token, verb, { roomId: id, ...more }), await api(spaceId, token, verb, { roomId: NOWHERE, ...more })];
       expect([there.status, there.text], verb).toEqual([403, FORBIDDEN]);
       expect(nowhere.text, verb).toBe(there.text);
@@ -168,22 +168,33 @@ it('S-SS-13: a restriction outlives leaving and coming back; a grant does not', 
   expect(await audience()).toBe(3);
   expect((await send(r, 'yes')).status).toBe(200);
 
+  // Somebody held to reading is a new reader when they join.
+  await manage(w, { op: 'restrict', uids: uids('r'), ceiling: 'r' });
+  await unshare('r');
+  await role('r', 'writer');
+  expect(await audience()).toBe(4);
+  expect((await send(r, 'no')).text).toBe(FORBIDDEN);
+  // The right to write for everyone is no new reader.
+  await manage(w, { op: 'grant', to: 'everyone', right: 'r' });
+  await manage(w, { op: 'grant', to: 'everyone', right: 'rw' });
+  expect(await audience()).toBe(4);
+
   // Lifted for somebody who is not here: nobody gains until they come.
   await manage(w, { op: 'restrict', uids: uids('r'), ceiling: 'none' });
   await unshare('r');
   await manage(w, { op: 'unrestrict', uids: uids('r') });
-  expect(await audience()).toBe(3);
-  await role('r', 'reader');
   expect(await audience()).toBe(4);
+  await role('r', 'reader');
+  expect(await audience()).toBe(5);
   // A restriction on somebody without a grant is lifted for nothing.
   await manage(owner, { op: 'withdraw', from: 'everyone' });
   await manage(w, { op: 'restrict', uids: uids('r'), ceiling: 'none' });
   await manage(w, { op: 'unrestrict', uids: uids('r') });
-  expect(await audience()).toBe(4);
+  expect(await audience()).toBe(5);
 });
 
 it('S-SS-13: the creator manages while a member, not over the anchor owner; a co-owner never does', async () => {
-  const { owner, co, w, manage, read, send, settings, role, unshare } = await channel();
+  const { owner, co, w, manage, read, readers, send, settings, role, unshare } = await channel();
   await manage(w, { op: 'grant', to: uids('co'), right: 'rw' });
   // A co-owner of the space who may write here still manages nothing.
   expect((await manage(co, { op: 'rename', name: 'mine' })).text).toBe(FORBIDDEN);
@@ -218,6 +229,8 @@ it('S-SS-13: the creator manages while a member, not over the anchor owner; a co
   // The anchor owner writes once they are granted it.
   await manage(owner, { op: 'grant', to: uids('owner'), right: 'rw' });
   expect((await send(owner, 'hello')).status).toBe(200);
+  // They are the anchor among the readers, not one more.
+  expect((await readers(owner)).body).toMatchObject({ anchor: 'user:owner', readers: uids('co', 'w') });
 });
 
 it('S-SS-13: a person’s own no is theirs alone, holds after they come back, and stops nobody’s message (G-TC-1)', async () => {
@@ -351,6 +364,12 @@ it('S-SS-13: changes that give are limited by the minute; taking away, archiving
   expect((await decline(r, false)).status).toBe(200);
   await setClock(spaceId, NOW + RATE_WINDOW_MS);
   expect((await manage(w, { op: 'rename', name: 'h' })).status).toBe(200);
+  // Making a channel counts as a send does, also when it finds one that is there.
+  await withCore(spaceId, (core) => {
+    core.limits = { ...core.limits, senderRate: 1 };
+  });
+  expect((await create(w, 'other')).status).toBe(200);
+  expect((await create(w, 'other')).body).toMatchObject({ error: 'quotaExceeded', limit: 'senderRate' });
   expect((await api(spaceId, owner, 'roomAdminInfo', { roomId: id })).body.name).toBe('h');
 });
 
@@ -382,7 +401,8 @@ it('S-SS-13: with channels switched off nothing new is made, and rights are stil
   const off = [503, { error: 'unavailable', retryAfter: expect.any(Number) }];
   const is = async (answer: Promise<{ status: number; body: unknown }>) => [(await answer).status, (await answer).body];
   const page = (token: string) => api(spaceId, token, 'roomList');
-  const giving: ChannelChange[] = [{ op: 'rename', name: 'n' }, { op: 'grant', to: 'everyone', right: 'r' }];
+  await manage(w, { op: 'grant', to: uids('r2'), right: 'r' });
+  const giving: ChannelChange[] = [{ op: 'rename', name: 'n' }, { op: 'grant', to: 'everyone', right: 'r' }, { op: 'grant', to: uids('r2'), right: 'rw' }];
 
   await switchOn(spaceId, READ);
   expect((await page(w)).body.channels).toHaveLength(1);
