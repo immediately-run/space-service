@@ -14,10 +14,13 @@ it('sends, reads, removes, moves and limits comments, and passes on an error’s
   };
   const [owner, reader] = [await as('user:owner'), await as('user:r')];
   try {
-    await owner.create();
+    await owner.create('personal');
     await owner.put('/doc', 1);
     expect(await owner.roomSend({ subject: '/doc', retryKey: 'k', body: 'x' })).toEqual({ ok: false, error: 'notShared' });
+    expect(await owner.setRole('user:r', 'reader')).toEqual({ ok: false, error: 'notShared' });
+    expect(await owner.convertSpaceToShared()).toEqual({ ok: true, seq: 1 });
     await owner.setRole('user:r', 'reader');
+    expect(await owner.members()).toMatchObject({ ok: true, kind: 'shared' });
     expect(await reader.roomInfo('/doc')).toEqual({ ok: true, room: null });
 
     const sent = await reader.roomSend({ subject: '/doc', retryKey: 'k', body: 'hi', loci: ['object:a'] });

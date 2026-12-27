@@ -30,12 +30,12 @@ it('S-SS-3: softDelete sends revoked to every socket, and a new hello is forbidd
     expect(await after.next()).toEqual({ type: FRAME.forbidden });
     expect(await never.next()).toEqual({ type: FRAME.forbidden });
     expect((await after.closed).code).toBe((await never.closed).code);
-    for (const verb of ['read', 'put', 'members', 'setRole', 'softDelete', 'create'] as const) {
-      const res = await api(spaceId, token, verb, { path: '/kept', data: 1, uid: 'user:z', role: 'reader' });
+    for (const verb of ['read', 'put', 'members', 'setRole', 'convertSpaceToShared', 'softDelete', 'create'] as const) {
+      const res = await api(spaceId, token, verb, { path: '/kept', data: 1, uid: 'user:z', role: 'reader', kind: 'shared' });
       expect(res.status, verb).toBe(403);
       if (verb !== 'create') expect(res.text).toBe((await api(nowhere, token, verb, { path: '/kept', data: 1, uid: 'user:z', role: 'reader' })).text);
     }
   }
   // The id is not reusable by anyone.
-  expect((await api(spaceId, await mint('user:someone-else'), 'create')).status).toBe(403);
+  expect((await api(spaceId, await mint('user:someone-else'), 'create', { kind: 'shared' })).status).toBe(403);
 });

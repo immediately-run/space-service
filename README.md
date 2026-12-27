@@ -13,7 +13,7 @@ runtime from becoming a lock-in.
 
 The design is `STORE_PORTABILITY_SPEC` §5.5 in `immediately-run/docs`. This repository is the
 first slice of it (roadmap items R3-1282 and R3-1283): files with the `rev` compare-and-set and the atomic
-commit, roles with the `everShared` latch, the soft-delete tombstone, the `seq` change feed with
+commit, roles, Private and Shared spaces, the soft-delete tombstone, the `seq` change feed with
 resume, the revocation push, and token verification. Invitations, quotas, blobs, the per-user
 index objects and the browser host's adapter are later items. It also holds the drill that
 measures the design on both hosts.
@@ -26,7 +26,7 @@ src/core/         runtime-neutral: the whole service
   protocol.ts       the wire contract: verbs, frames, errors, close codes, limits
   auth.ts           the token verifier (ES256, audience-bound, exp required)
   files.ts          file records, the rev CAS, the atomic commit, the change log
-  members.ts        roles, the latch, the tombstone
+  members.ts        roles, Private and Shared, the tombstone
   rooms.ts          comments on a document: positions, retry keys, reading
   session.ts        any socket: hello and its deadline, token expiry, pings, closes, who gets a frame
   feed.ts           a space's feed on top of it: resume / snapshot, deltas, the revocation push
@@ -73,14 +73,15 @@ It is never the identity provider's ID token.
 
 | Verb | Body | Answer | Who |
 |---|---|---|---|
-| `create` | — | `{ seq: 0 }` | any token holder; becomes the anchor owner |
+| `create` | `{ kind: 'personal' \| 'shared' }` | `{ seq: 0 }` | any token holder; becomes the anchor owner |
 | `put` | `{ path, data, basedOn?, opId? }` | `{ seq, rev }` | owner, writer |
 | `delete` | `{ path, basedOn?, opId? }` | `{ seq }` | owner, writer |
 | `commit` | `{ changes: [{ op: 'put' \| 'delete', path, data?, basedOn? }], opId?, moves? }` | `{ seq, unmoved? }` | owner, writer |
 | `read` | `{ path }` | `{ data, rev }` | any member |
-| `members` | — | `{ members: [{ uid, role }], everShared }` | any member |
+| `members` | — | `{ members: [{ uid, role }], kind }` | any member |
 | `setRole` | `{ uid, role }` | `{ seq }` | owner |
 | `unshare` | `{ uid }` | `{ seq }` | owner |
+| `convertSpaceToShared` | — | `{ seq }` | the anchor owner; a co-owner is `forbidden` |
 | `softDelete` | — | `{ seq }` | owner |
 | `roomInfo` | `{ subject, checkMark? }` | `{ room: null }`, or `{ room: { id, first, last, unreadHead }, markOk? }` | any member |
 | `roomSend` | `{ subject, retryKey, body, loci?, re? }` | `{ roomId, mark, removed? }` | any member |
@@ -97,8 +98,12 @@ It is never the identity provider's ID token.
   most once. A rename is `commit [delete old, put new]`, with `moves` for the comments to follow.
 - Every committed changeset takes exactly one `seq`. A file's `rev` is the `seq` of the commit
   that wrote it, so a `rev` is never reused on a path, even across a delete. Treat it as opaque.
-- `setRole` grants a role or changes one. Granting `writer` or `owner` to anyone but the anchor
-  owner sets the `everShared` latch in the same transaction; nothing unsets it.
+- `kind` is `personal` (Private: the anchor owner alone) or `shared`. `create` must say which.
+- `setRole` grants a role or changes one. In a Private space it answers `notShared` for anyone but the
+  anchor owner, readers included. It never makes the space Shared.
+- `convertSpaceToShared` makes a Private space Shared, for good. It adds nobody, and closes the
+  owner's feeds after an `access`, so that every client reads the kind again. The service can't see
+  whether a person agreed: the host asks first. Repeating it changes nothing.
 
 Errors are `{ error }` with a status:
 
@@ -109,7 +114,7 @@ Errors are `{ error }` with a status:
 | `boundExceeded` | 413 | a commit over `COMMIT_BOUND` or `MOVES_BOUND`; nothing was written |
 | `invalid` | 400 | a granted caller sent a malformed request |
 | `notFound` | 404 | a granted caller read a path that holds no file, or commented first on a document that is not there |
-| `notShared` | 409 | a comment in a space nobody else can read |
+| `notShared` | 409 | the space is Private, and the verb needs a Shared one: `setRole`, or a comment |
 | `gone` | 410 | a `re`, or the mark to remove, names no message any more; `first` and `last` are the marks there are |
 | `tooLarge` | 413 | one message's content is over `MAX_MESSAGE_BYTES`; `limitBytes` says how much fits |
 | `commentsOff` | 403 | the owner does not let this member comment; `who` is the setting |
@@ -192,8 +197,8 @@ first comment creates. Every member reads it and writes to it, readers included.
 - **The space's database is the only authority.** Every check that grants anything reads the
   space's own tables in the turn that acts on it.
 - **The schema is the second gate.** Triggers make the states the core must never produce
-  unwritable: the latch never goes back, a write-capable member cannot exist in an unlatched
-  space, the anchor owner stays an owner, `rev` and `seq` never decrease.
+  unwritable: a Shared space never becomes Private, nobody but the anchor owner is a member of a
+  Private one, the anchor owner stays an owner, `rev` and `seq` never decrease.
 - **Hibernation.** On Cloudflare, sockets are accepted through the hibernation API; the uid, role
   and token expiry are serialised onto each socket, and one alarm is kept at the earliest expiry.
 
@@ -210,7 +215,7 @@ are signed by a real signer with a key made for the run.
 | S-SS-3 | `S-SS-3.delete.test.ts` | `softDelete` sends `revoked` to every socket; afterwards every hello and verb is `forbidden` for everyone, byte-identical to a space that never existed. |
 | S-SS-4 | `S-SS-4.cas.test.ts` | A stale `basedOn` is `conflict`. A commit with one stale entry applies nothing and logs nothing. A commit of `COMMIT_BOUND + 1` is `boundExceeded`. Malformed writes are refused whole. |
 | S-SS-5 | `S-SS-5.rename.test.ts` | `commit [delete old, put new]` is one delta; observers arriving during it see the old path or the new one, never both or neither. |
-| S-SS-6 | `S-SS-6.latch.test.ts` | `setRole` to a non-owner writer sets the latch in the same transaction. Raw statements that would unset it, or skip it, fail on the schema's triggers. |
+| S-SS-6 | `S-SS-6.kind.test.ts` | A space is created Private or Shared. A Private one admits nobody else, a reader included. Only the anchor owner converts it, which closes every session and adds nobody, and it stays Shared when everybody has left. Raw statements that would admit somebody, go back to Private or replace the space's row fail on the schema's triggers. |
 | S-SS-7 | `S-SS-7.token.test.ts` | An expired token, a wrong audience, a foreign key, a missing `exp` and a non-member all get the identical `forbidden`. A socket closes at its token's `exp` on the fake clock. |
 | S-SS-8 | `S-SS-8.echo.test.ts` | A delta carries its writer's `opId`, live and replayed. |
 | S-SS-9 | `S-SS-9.comments.test.ts` | Concurrent comments take contiguous positions in one room. A retry gets the first receipt; other content is a `conflict`. A mark whose id does not match is `gone`. A later member reads the whole history; a removed one gets the `forbidden` of a space that never was. |
@@ -318,9 +323,8 @@ rediscovered.
 - **Known limit: a stuck space still answers pings.** Heartbeats are answered outside the core
   on both hosts (that is what lets an object hibernate), so a holder's watchdog proves the
   connection, not that the space is processing requests.
-- **Whether a space is shared is worked out from its members** (`members.isShared`): the latch is set,
-  or somebody besides the owner is in it. The latch alone misses a space shared only with readers.
-  IR-71 gives the space an explicit Shared mark, and this function then reads that.
+- **Spaces from before `0004_space_kind.sql` are Shared**, also those with only their owner in them. Nothing
+  had recorded a reader who was removed again, so none could be shown to have been Private all along.
 - **A comment's `subject` is held to one spelling; a file's path is not.** File paths stay as opaque as
   they were. A host that writes them without a leading `/` gets a space where nothing can be
   commented on, so the adapter (IR-75) must write `/a/b`.

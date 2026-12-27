@@ -8,7 +8,7 @@ import type { WebSocket } from 'ws';
 import { verifyToken } from '../core/auth';
 import { bearer, forbidden, notRouted, readBody, respond, route } from '../core/http';
 import type { Attachment, Clock, Config, Scheduler, Socket } from '../core/ports';
-import { CLOSE, FORBIDDEN_FRAME, FRAME, HEARTBEAT_FRAME, HELLO_TIMEOUT_MS, PING_FRAME, VERB, parseClientFrame } from '../core/protocol';
+import { CLOSE, ERROR, FORBIDDEN_FRAME, FRAME, HEARTBEAT_FRAME, HELLO_TIMEOUT_MS, PING_FRAME, VERB, fail, parseClientFrame, parseCreate } from '../core/protocol';
 import { SpaceCore } from '../core/space';
 import { systemClock } from './clock';
 import { SpaceQueues } from './queue';
@@ -127,6 +127,8 @@ export class LocalHost {
       const claims = await verifyToken(bearer(req), this.opts.config, this.clock.now());
       if (!claims) return forbidden();
       const body = await readBody(req);
+      // Refused as the core would, but before a database is made for it.
+      if (r.verb === VERB.create && !parseCreate(body)) return respond(fail(ERROR.invalid));
       const space = this.space(r.spaceId, r.verb === VERB.create);
       if (!space) return forbidden();
       try {

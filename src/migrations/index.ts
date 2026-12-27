@@ -3,9 +3,11 @@
 import init from './0001_init.sql';
 import rooms from './0002_rooms.sql';
 import roomLimits from './0003_room_limits.sql';
+import spaceKind from './0004_space_kind.sql';
 
 export const MIGRATIONS: { version: number; sql: string }[] = [
   { version: 1, sql: init },
   { version: 2, sql: rooms },
   { version: 3, sql: roomLimits },
+  { version: 4, sql: spaceKind },
 ];

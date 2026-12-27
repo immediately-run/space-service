@@ -1,7 +1,7 @@
 // spaceClient.ts — the verbs of the wire contract (STORE_PORTABILITY_SPEC §5.5.3) over HTTP, for
 // one space and one token holder. Runtime-neutral: it uses `fetch`.
 import { feedPath, verbPath } from '../core/http';
-import { ERROR, OP, VERB, type ErrorCode, type Mark, type Move, type Role, type RoomLimits, type RoomMessage, type Verb, type Who } from '../core/protocol';
+import { ERROR, OP, VERB, type ErrorCode, type Mark, type Move, type Role, type RoomLimits, type RoomMessage, type SpaceKind, type Verb, type Who } from '../core/protocol';
 
 /** What an error may carry besides its code; each code's own fields are in protocol.ts. */
 export interface ErrorDetail {
@@ -68,7 +68,7 @@ export class SpaceClient {
     return { ...(detail as ErrorDetail), ok: false, error: (error as ErrorCode | undefined) ?? ERROR.invalid };
   }
 
-  create = () => this.call<{ seq: number }>(VERB.create);
+  create = (kind: SpaceKind) => this.call<{ seq: number }>(VERB.create, { kind });
   put = (path: string, data: unknown, o: WriteOptions = {}) => this.call<{ seq: number; rev: number }>(VERB.put, { path, data, ...o });
   delete = (path: string, o: WriteOptions = {}) => this.call<{ seq: number }>(VERB.delete, { path, ...o });
   /**
@@ -79,9 +79,11 @@ export class SpaceClient {
    */
   commit = (changes: CommitChange[], o: { opId?: string; moves?: Move[] } = {}) => this.call<{ seq: number; unmoved?: Move[] }>(VERB.commit, { changes, ...o });
   read = (path: string) => this.call<{ data: unknown; rev: number }>(VERB.read, { path });
-  members = () => this.call<{ members: { uid: string; role: Role }[]; everShared: boolean }>(VERB.members);
+  members = () => this.call<{ members: { uid: string; role: Role }[]; kind: SpaceKind }>(VERB.members);
   setRole = (uid: string, role: Role) => this.call<{ seq: number }>(VERB.setRole, { uid, role });
   unshare = (uid: string) => this.call<{ seq: number }>(VERB.unshare, { uid });
+  /** Make a Private space Shared. It cannot be undone, so the host asks the owner first. */
+  convertSpaceToShared = () => this.call<{ seq: number }>(VERB.convertSpaceToShared);
   softDelete = () => this.call<{ seq: number }>(VERB.softDelete);
 
   roomInfo = (subject: string, checkMark?: Mark) => this.call<RoomInfo>(VERB.roomInfo, { subject, checkMark });

@@ -3,7 +3,7 @@
 // room for each document, and no silent gap for a reader.
 import { expect, it } from 'vitest';
 import { MAX_LOCI, MAX_LOCUS_LENGTH, MAX_MESSAGE_BYTES, PAYLOAD_FORMS, PAYLOAD_FORM, ROOM_READ_LIMIT, type Mark, type RoomMessage } from '../../src/core/protocol';
-import { api, hello, mint, newSpace, newSpaceId, setClock } from '../lib/harness';
+import { api, hello, mint, newPrivateSpace, newSpace, newSpaceId, setClock } from '../lib/harness';
 import { withCore } from '#host';
 
 const DOC = '/boards/plan';
@@ -177,7 +177,7 @@ it('S-SS-9: a later member reads the whole history; everyone else gets the forbi
 });
 
 it('S-SS-9: a first comment needs a shared space and a document, and otherwise stores nothing', async () => {
-  const { spaceId, owner, r } = await newSpace('r');
+  const { spaceId, owner, r } = await newPrivateSpace('r');
   await api(spaceId, owner, 'put', { path: '/a/b/c', data: 1 });
   await api(spaceId, owner, 'put', { path: '/x/yz', data: 1 });
   const send = (token: string, subject: string) => api(spaceId, token, 'roomSend', { subject, retryKey: `k${subject}`, body: 'hi' });
@@ -186,7 +186,7 @@ it('S-SS-9: a first comment needs a shared space and a document, and otherwise s
   expect([alone.status, alone.body]).toEqual([409, { error: 'notShared' }]);
   expect(await count(spaceId, 'rooms')).toBe(0);
 
-  // One reader is enough to be shared, although it does not set the latch.
+  await api(spaceId, owner, 'convertSpaceToShared');
   await api(spaceId, owner, 'setRole', { uid: 'user:r', role: 'reader' });
   // `/x/yz` is not below `/x/y`.
   for (const nothing of ['/x/y', '/a/b/c/d', '/z']) {
@@ -200,15 +200,14 @@ it('S-SS-9: a first comment needs a shared space and a document, and otherwise s
   expect((await api(spaceId, r, 'roomInfo', { subject: '/x' })).body).toEqual({ room: null });
 });
 
-it('S-SS-9: a retry is answered when the space is no longer shared, and a new comment is not', async () => {
-  // Shared with a reader only, so the latch is not set and the space can stop being shared.
+it('S-SS-9: a shared space keeps its comments when everybody else has left', async () => {
   const { spaceId, owner } = await newSpace('r');
   await api(spaceId, owner, 'put', { path: DOC, data: 1 });
   await api(spaceId, owner, 'setRole', { uid: 'user:r', role: 'reader' });
   const send = (retryKey: string) => api(spaceId, owner, 'roomSend', { subject: DOC, retryKey, body: 'one' });
   const sent = await send('a');
   await api(spaceId, owner, 'unshare', { uid: 'user:r' });
-  expect((await send('b')).body).toEqual({ error: 'notShared' });
+  expect((await send('b')).status).toBe(200);
   expect((await send('a')).text).toBe(sent.text);
 });
 

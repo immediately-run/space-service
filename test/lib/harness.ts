@@ -3,7 +3,7 @@
 import { SignJWT, importJWK } from 'jose';
 import { AUDIENCE, SIGNING_JWK, call, open, withCore } from '#host';
 import { verbPath } from '../../src/core/http';
-import { FRAME, PING_FRAME, helloFrame, parseServerFrame, type ServerFrame, type Verb } from '../../src/core/protocol';
+import { FRAME, PING_FRAME, helloFrame, parseServerFrame, type ServerFrame, type SpaceKind, type Verb } from '../../src/core/protocol';
 
 /** The WebSocket API both hosts' test sockets share. */
 export interface RawSocket {
@@ -199,13 +199,19 @@ export function tick(spaceId: string): Promise<void> {
   return withCore(spaceId, (core) => core.alarm());
 }
 
-/** A new space with its owner, and tokens for whoever else the scenario names. */
-export async function newSpace<const U extends string>(...others: U[]): Promise<{ spaceId: string; owner: string } & Record<U, string>> {
+type NewSpace<U extends string> = { spaceId: string; owner: string } & Record<U, string>;
+
+/** A new Shared space with its owner, and tokens for whoever else the scenario names. */
+export const newSpace = <const U extends string>(...others: U[]): Promise<NewSpace<U>> => createSpace('shared', others);
+/** The same, Private. */
+export const newPrivateSpace = <const U extends string>(...others: U[]): Promise<NewSpace<U>> => createSpace('personal', others);
+
+async function createSpace<U extends string>(kind: SpaceKind, others: U[]): Promise<NewSpace<U>> {
   const spaceId = newSpaceId();
   const owner = await mint('user:owner');
-  const created = await api(spaceId, owner, 'create');
+  const created = await api(spaceId, owner, 'create', { kind });
   if (created.status !== 200) throw new Error(`create failed: ${created.text}`);
   const tokens: Record<string, string> = {};
   for (const name of others) tokens[name] = await mint(`user:${name}`);
-  return { spaceId, owner, ...tokens } as { spaceId: string; owner: string } & Record<U, string>;
+  return { spaceId, owner, ...tokens } as NewSpace<U>;
 }
