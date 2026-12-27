@@ -46,6 +46,12 @@ function open(ports: Ports): { socket: Socket; a: Attachment }[] {
   return out;
 }
 
+/** Live admitted attachments, for comparing authority before and after a commit. */
+export function* admitted(ports: Ports): Iterable<Admitted> {
+  const now = ports.clock.now();
+  for (const { a } of open(ports)) if (isAdmitted(a) && a.exp > now) yield a;
+}
+
 /** Ask for the next wake-up: the earliest instant a socket must be closed. */
 export function reschedule(ports: Ports): void {
   let at: number | null = null;

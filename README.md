@@ -64,7 +64,7 @@ npm start -- --data-dir ./data --public-key-file ./platform.pub.pem --audience m
 
 It listens on `127.0.0.1:8787` (`--host`, `--port`) and trusts exactly one key: the SPKI PEM in
 `--public-key-file`. Each space is one file, `<data-dir>/<spaceId>.sqlite`, held exclusively by
-the process. Channels are off unless `--channels read,send` names the parts to switch on; on
+the process. Channels are off unless `--channels read,send,event` names the parts to switch on; on
 Cloudflare the variable `CHANNELS` does the same.
 
 ## The wire contract
@@ -220,8 +220,8 @@ document. Its messages are stored, read and removed as comments are, with the sa
   counts, even one to the anchor owner. Channel creation has its own rate of 30 requests per minute,
   including retries. A person makes ten changes a minute, in
   all channels and with `roomSelf` together. One that only takes a right away, archives or declines is never refused for this, and does not count.
-- **`read` and `send` are switched on apart from each other.** `send` covers whatever adds something: a
-  message, a channel, a change that gives. With both off, receipts of stored messages, removals, `roomAdminInfo`,
+- **`read`, `send` and `event` are independent switches.** `send` covers whatever adds something: a
+  message, a channel, a change that gives. `event` enables live channel activity notices. With every part off, receipts of stored messages, removals, `roomAdminInfo`,
   `roomSelf` and taking rights away still work. Comments have no switch.
 - **`archivedComments` is no part of this**: it lists the comments that a move put away, so that the
   anchor owner can find and remove them. Show it to a person, never to an app.
@@ -229,10 +229,12 @@ document. Its messages are stored, read and removed as comments are, with the sa
 ### The feed — `GET /v1/spaces/{spaceId}/feed`, a WebSocket per mounted space
 
 ```
-→ hello { token, sinceSeq? }
-← access { role, seq }                          first answer to a hello
+→ hello { token, sinceSeq?, rooms? }
+← access { role, seq, rooms?, channels? }      first answer to a hello
 ← snapshot { seq, docs: [{ path, data, rev }], more? }    with no sinceSeq, or one the log no longer reaches
 ← delta { seq, changes: [{ path, op, rev }], opId? }      one per committed changeset, in order
+← room { roomId, latest, threadRoot? }         a committed change to a room, to current readers only
+← changed { what: 'rooms' }                     opaque invalidation to sockets that lost live room access
 ← access { role, seq }   then close 4409        the socket's uid changed role: reconnect and resume
 ← revoked                then close 4410        the uid lost access, or the space was deleted
 ← forbidden              then close 4403        the hello was refused, for any reason
@@ -245,6 +247,13 @@ document. Its messages are stored, read and removed as comments are, with the sa
 - **Echo.** A delta carries the `opId` of the write that caused it, so a holder tells its own
   write from a remote one.
 - **Deltas carry no data.** A delta names what changed; the holder reads what it needs with `read`.
+- **Room hints are opt-in.** `hello { rooms: 1 }` negotiates the room version and `access` lists the
+  enabled channel parts. Notices carry full room marks, not content or file `seq`, and never replay.
+  `changed { what: 'rooms' }` leaves files connected and tells the holder to drop its cached room
+  authorization and check it again. The reference client's `roomRefresh` coalesces room IDs as hints,
+  and runs on admission and every 30 s even without one. Call `refreshRooms()` on focus or resume.
+  Refresh watched heads, read from each room's last handled mark, and discard results from an old
+  `roomAccessGeneration`. A hint is never proof of access or a read cursor.
 - **Revocation.** A role change, an unshare or a soft delete commits, pushes `access` or
   `revoked` to the affected sockets and closes them, all in one turn. No delta reaches a socket
   after its authority changed.
@@ -266,7 +275,8 @@ document. Its messages are stored, read and removed as comments are, with the sa
   Private one, the anchor owner stays an owner, `rev` and `seq` never decrease, a member who leaves
   keeps no grant to a room.
 - **Hibernation.** On Cloudflare, sockets are accepted through the hibernation API; the uid, role
-  and token expiry are serialised onto each socket, and one alarm is kept at the earliest expiry.
+  token expiry and negotiated room version are serialised onto each socket, and one alarm is kept
+  at the earliest expiry. Room rights are read from SQLite, not from socket attachments.
 
 ## The scenarios
 
@@ -292,6 +302,7 @@ are signed by a real signer with a key made for the run.
 | S-SS-14 | `S-SS-14.channel-sends.test.ts` | A message for the readers there were is not stored for more until it is sent again with the new audience; one stored before gets its receipt. One key is one message across comments and channels. At a limit, or switched off, everything but new messages goes on. The anchor owner finds and removes archived comments. |
 | S-SS-15 | `S-SS-15.channel-boundaries.test.ts` | Permanent purpose marks block channel access after a join. Invalid identities, wire bytes, extra fields and cross-form receipts fail. Creation has its own rate. Readers see both revisions. |
 | S-SS-16 | `S-SS-16.threads.test.ts` | Two threads run through one another, page one by one, and leave the raw log whole. Only a message of the channel that is still there is answered. What roots say is what the log says, after removals, retries, a failure halfway and a restart. In a full channel both reads use their indexes. A page stays within its bytes. |
+| S-SS-17 | `S-SS-17.room-notices.test.ts` | Only negotiated, current readers get room pointers. A room access loss invalidates just the affected sockets, including after Cloudflare eviction. A missed last hint is recoverable from the head and the room's own mark; reconnect replays files only. Legacy files and comments still work. |
 
 Unit tests: `protocol.test.ts` and `session.test.ts` (which sockets a frame reaches; both hosts), `client.test.ts` (the client's comment and channel calls and what it passes on from an error), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
 echo), `queue.test.ts` (per-space queues), `hosts.test.ts` (no scenario runs on one host only),

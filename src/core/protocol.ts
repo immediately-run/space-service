@@ -527,7 +527,7 @@ export function parseReadThread(body: unknown): ThreadQuery | null {
 // ── Channels: named rooms about no document (THREADED_CHAT_SPEC §2) ─────────────────────────
 
 /** The parts of channels a service switches on, each by itself (THREADED_CHAT_SPEC §7.3). */
-export const CHANNEL_PART = { read: 'read', send: 'send' } as const;
+export const CHANNEL_PART = { read: 'read', send: 'send', event: 'event' } as const;
 export type ChannelPart = (typeof CHANNEL_PART)[keyof typeof CHANNEL_PART];
 /** What the setting switches on. A name it does not know switches nothing on. */
 export const channelParts = (setting: string | undefined): ReadonlySet<ChannelPart> => new Set(Object.values(CHANNEL_PART).filter((part) => setting?.split(',').some((s) => s.trim() === part)));
@@ -679,6 +679,8 @@ export const FRAME = {
   revoked: 'revoked',
   heartbeat: 'heartbeat',
   forbidden: 'forbidden',
+  room: 'room',
+  changed: 'changed',
 } as const;
 
 /** A file as a snapshot carries it; `data` is the record as the writer sent it. */
@@ -693,7 +695,22 @@ export interface DeltaChange {
   rev: number;
 }
 
-export type HelloFrame = { type: typeof FRAME.hello; token: string; sinceSeq?: number };
+export const ROOMS_VERSION = 1;
+export const ROOM_REFRESH_INTERVAL_MS = 30_000;
+export const ROOMS_CHANGED = 'rooms';
+
+export interface RoomNotice {
+  roomId: string;
+  latest: Mark;
+  threadRoot?: Mark;
+}
+
+export interface RoomFeedAccess {
+  rooms: number;
+  channels?: ChannelPart[];
+}
+
+export type HelloFrame = { type: typeof FRAME.hello; token: string; sinceSeq?: number; rooms?: number };
 export type ClientFrame = HelloFrame | { type: typeof FRAME.ping };
 
 export type ServerFrame =
@@ -703,7 +720,9 @@ export type ServerFrame =
   | { type: typeof FRAME.delta; seq: number; changes: DeltaChange[]; opId?: string }
   /** The role this socket holds, as of `seq`. First answer to a `hello`; sent again, before the
    *  socket closes, when the role changes. */
-  | { type: typeof FRAME.access; role: Role; seq: number }
+  | ({ type: typeof FRAME.access; role: Role; seq: number } & Partial<RoomFeedAccess>)
+  | ({ type: typeof FRAME.room } & RoomNotice)
+  | { type: typeof FRAME.changed; what: typeof ROOMS_CHANGED }
   | { type: typeof FRAME.revoked }
   | { type: typeof FRAME.heartbeat }
   | { type: typeof FRAME.forbidden };
@@ -714,8 +733,10 @@ export const HEARTBEAT_FRAME = JSON.stringify({ type: FRAME.heartbeat });
 export const FORBIDDEN_FRAME = JSON.stringify({ type: FRAME.forbidden });
 export const REVOKED_FRAME = JSON.stringify({ type: FRAME.revoked });
 
-export const helloFrame = (token: string, sinceSeq?: number): string => JSON.stringify({ type: FRAME.hello, token, ...(sinceSeq === undefined ? {} : { sinceSeq }) });
-export const accessFrame = (role: Role, seq: number): string => JSON.stringify({ type: FRAME.access, role, seq });
+export const helloFrame = (token: string, sinceSeq?: number, rooms?: number): string => JSON.stringify({ type: FRAME.hello, token, sinceSeq, rooms });
+export const accessFrame = (role: Role, seq: number, roomFeed?: RoomFeedAccess): string => JSON.stringify({ type: FRAME.access, role, seq, ...roomFeed });
+export const roomFrame = ({ roomId, latest, threadRoot }: RoomNotice): string => JSON.stringify({ type: FRAME.room, roomId, latest, threadRoot });
+export const ROOMS_CHANGED_FRAME = JSON.stringify({ type: FRAME.changed, what: ROOMS_CHANGED });
 export const deltaFrame = (seq: number, changes: DeltaChange[], opId?: string | null): string =>
   JSON.stringify({ type: FRAME.delta, seq, changes, ...(opId ? { opId } : {}) });
 /** `docs` are `{ path, rev, data }` with `data` already JSON text, spliced in without a re-parse. */
@@ -738,13 +759,21 @@ export function parseClientFrame(text: unknown): ClientFrame | null {
   if (x.type === FRAME.ping) return { type: FRAME.ping };
   if (x.type !== FRAME.hello || typeof x.token !== 'string') return null;
   if (x.sinceSeq !== undefined && !isSeq(x.sinceSeq)) return null;
-  return { type: FRAME.hello, token: x.token, ...(x.sinceSeq === undefined ? {} : { sinceSeq: x.sinceSeq as number }) };
+  const rooms = typeof x.rooms === 'number' && Number.isInteger(x.rooms) && x.rooms > 0 ? Math.min(x.rooms, ROOMS_VERSION) : undefined;
+  return { type: FRAME.hello, token: x.token, ...(x.sinceSeq === undefined ? {} : { sinceSeq: x.sinceSeq as number }), ...(rooms === undefined ? {} : { rooms }) };
 }
 
 /** A frame from the service, as its client reads it. The service is trusted for shape. */
 export function parseServerFrame(text: unknown): ServerFrame | null {
   const x = parseJson(text);
   if (!x || typeof x.type !== 'string' || !Object.hasOwn(FRAME, x.type) || x.type === FRAME.hello || x.type === FRAME.ping) return null;
+  if (x.type === FRAME.changed) return x.what === ROOMS_CHANGED && onlyFields(x, 'type', 'what') ? { type: FRAME.changed, what: ROOMS_CHANGED } : null;
+  if (x.type === FRAME.room) {
+    const latest = parseMark(x.latest);
+    const threadRoot = x.threadRoot === undefined ? undefined : parseMark(x.threadRoot);
+    if (!isRoomId(x.roomId) || !latest || threadRoot === null || !onlyFields(x, 'type', 'roomId', 'latest', 'threadRoot')) return null;
+    return { type: FRAME.room, roomId: x.roomId, latest, ...(threadRoot ? { threadRoot } : {}) };
+  }
   return x as unknown as ServerFrame;
 }
 

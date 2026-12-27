@@ -2,7 +2,7 @@
 // on fake timers. The frames it is fed are built by the protocol's own builders.
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { FeedClient, type FeedEvents, type RevokedReason } from '../../src/client/feedClient';
-import { FORBIDDEN_FRAME, HEARTBEAT_FRAME, PING_FRAME, REVOKED_FRAME, accessFrame, deltaFrame, helloFrame, snapshotFrame } from '../../src/core/protocol';
+import { FORBIDDEN_FRAME, HEARTBEAT_FRAME, PING_FRAME, REVOKED_FRAME, ROOMS_CHANGED_FRAME, ROOMS_VERSION, ROOM_REFRESH_INTERVAL_MS, accessFrame, deltaFrame, helloFrame, roomFrame, snapshotFrame } from '../../src/core/protocol';
 
 class FakeSocket {
   static all: FakeSocket[] = [];
@@ -38,7 +38,7 @@ const events: FeedEvents = {
   delta: (d, own) => log.push(`delta ${d.seq}${own ? ' own' : ''}`),
   access: (role, seq) => log.push(`access ${role} ${seq}`),
 };
-const make = (extra: { sinceSeq?: number } = {}) => new FeedClient({ url: 'ws://x/feed', WebSocket: FakeSocket, clock, token: () => 'tok', events, ...extra });
+const make = (extra: { sinceSeq?: number; events?: FeedEvents } = {}) => new FeedClient({ url: 'ws://x/feed', WebSocket: FakeSocket, clock, token: () => 'tok', events, ...extra });
 /** The client's current socket, opened. */
 async function opened(): Promise<FakeSocket> {
   await vi.advanceTimersByTimeAsync(0);
@@ -168,4 +168,75 @@ it('revoked and forbidden frames are terminal', async () => {
     expect(revoked).toEqual([reason]);
     expect(FakeSocket.all.at(-1)).toBe(socket);
   }
+});
+
+it('coalesces room hints, refreshes after loss without touching seq, and drops stale generations', async () => {
+  const roomRefresh = vi.fn();
+  const roomAccessChanged = vi.fn();
+  const client = make({ sinceSeq: 7, events: { ...events, roomRefresh, roomAccessChanged } });
+  const access = accessFrame('reader', 7, { rooms: ROOMS_VERSION });
+  const hint = (roomId: string) => roomFrame({ roomId, latest: { position: 100, id: 'm' } });
+  client.start();
+  const socket = await opened();
+  expect(socket.sent).toEqual([helloFrame('tok', 7, ROOMS_VERSION)]);
+  socket.frame(access);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(roomRefresh.mock.calls).toEqual([[0, []]]);
+
+  for (const id of ['A', 'B', 'A']) socket.frame(hint(id));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(roomRefresh.mock.calls.at(-1)).toEqual([0, ['A', 'B']]);
+  // No later hint arrives. The poll still asks for all watched heads.
+  await vi.advanceTimersByTimeAsync(ROOM_REFRESH_INTERVAL_MS);
+  expect(roomRefresh.mock.calls.at(-1)).toEqual([0, []]);
+
+  socket.frame(hint('stale'));
+  socket.frame(ROOMS_CHANGED_FRAME);
+  expect(client.roomAccessGeneration).toBe(1);
+  expect(roomAccessChanged.mock.calls).toEqual([[1]]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(roomRefresh.mock.calls.at(-1)).toEqual([1, []]);
+  client.refreshRooms(); // Focus.
+  await vi.advanceTimersByTimeAsync(0);
+  expect(roomRefresh.mock.calls.slice(-2)).toEqual([[1, []], [1, []]]);
+
+  socket.frame(hint('disconnecting'));
+  socket.emit('close');
+  expect(client.roomAccess).toBeNull();
+  expect(client.roomAccessGeneration).toBe(2);
+  await vi.advanceTimersByTimeAsync(250);
+  const resumed = await opened();
+  expect(resumed.sent).toEqual([helloFrame('tok', 7, ROOMS_VERSION)]);
+  resumed.frame(access);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(roomRefresh.mock.calls.at(-1)).toEqual([2, []]);
+  expect(client.seq).toBe(7);
+
+  resumed.frame(hint('pending on stop'));
+  client.stop();
+  expect(client.roomAccess).toBeNull();
+  expect(roomAccessChanged.mock.calls).toEqual([[1], [2], [3]]);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('does not enable room refresh on a legacy service or on the final access frame of a downgrade', async () => {
+  const roomRefresh = vi.fn();
+  const client = make({ events: { ...events, roomRefresh } });
+  client.start();
+  const old = await opened();
+  old.frame(accessFrame('writer', 0));
+  client.refreshRooms();
+  await vi.advanceTimersByTimeAsync(ROOM_REFRESH_INTERVAL_MS);
+  expect(client.roomAccess).toBeNull();
+  expect(roomRefresh).not.toHaveBeenCalled();
+  old.emit('close');
+  await vi.advanceTimersByTimeAsync(250);
+  const socket = await opened();
+  socket.frame(accessFrame('writer', 0, { rooms: ROOMS_VERSION }));
+  socket.frame(accessFrame('reader', 0));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(client.role).toBe('reader');
+  expect(client.roomAccess).toBeNull();
+  expect(roomRefresh).not.toHaveBeenCalled();
+  client.stop();
 });
