@@ -1,13 +1,14 @@
 // migrations.test.ts (Node only) — a space whose database is older than the code: the counts that
 // 0003 starts from are those of the messages already there, 0004 takes no space for Private, 0005
-// leaves comments as they are, and 0007 makes each message of a channel a thread.
+// leaves comments as they are, 0007 makes each message of a channel a thread, and 0008 lets one
+// from before it be edited.
 import { DatabaseSync } from 'node:sqlite';
 import { expect, it } from 'vitest';
 import { list } from '../../src/core/channels';
 import { migrate } from '../../src/core/db';
 import { create } from '../../src/core/members';
-import { ROOM_LIMITS, type Mark } from '../../src/core/protocol';
-import { archivedComments, read, readRoots, send } from '../../src/core/rooms';
+import { ROOM_LIMITS, type Mark, type RoomEvent } from '../../src/core/protocol';
+import { archivedComments, event, read, readRoots, send } from '../../src/core/rooms';
 import { MIGRATIONS } from '../../src/migrations/index';
 import { sqliteStore } from '../../src/local/store';
 
@@ -136,6 +137,38 @@ it('0007 makes every message of an older channel a thread of its own, and leaves
   expect(insert('c', 5, 'message', null)).toThrow('only there');
   expect(insert('d', 3, 'message', 3)).toThrow('only there');
   for (const root of [3, 4, 9]) expect(insert('c', 5, 'message', root)).toThrow('starts at a message');
-  expect(insert('c', 5, 'edit', 5)).toThrow('starts at a message');
+  expect(insert('c', 5, 'removed', 5)).toThrow('starts at a message');
   expect(() => store.exec("UPDATE room_messages SET thread_root = 2 WHERE room_id = 'c' AND position = 4").toArray()).toThrow('stays in its thread');
+});
+
+it('0008 changes no message of an older space, and one of a channel can be edited and reacted to', () => {
+  const store = databaseAt(7);
+  store.script(`
+    INSERT INTO space (id, owner, deleted, seq, kind) VALUES (1, 'o', 0, 0, 'shared');
+    INSERT INTO members (uid, role) VALUES ('o', 'owner');
+    INSERT INTO rooms (id, is_comments, created_by, name, create_key, create_name) VALUES ('c', 0, 'o', 'c', 'c', 'c');
+    INSERT INTO rooms (id, subject, is_comments, created_by) VALUES ('d', '/d', 1, 'o');
+    INSERT INTO room_grants (room_id, grantee, mode) VALUES ('c', 'member:o', 'rw'), ('d', 'space', 'rw');
+  `);
+  // As 0007's core wrote them.
+  const add = (room: string, key: string, form: number, payload: string, root: number | null) => {
+    store.exec("INSERT INTO room_messages (room_id, position, id, sender, ts, retry_key, kind, form, payload, thread_root) VALUES (?, 1, ?, 'o', 1, ?, 'message', ?, ?, ?)", room, `${room}1`, key, form, payload, root).toArray();
+    store.exec('UPDATE rooms SET head = 1 WHERE id = ?', room).toArray();
+  };
+  add('c', 'k1', 3, '{"audience":1,"body":"one"}', 1);
+  add('d', 'k2', 1, '{"body":"first"}', null);
+  const rows = () => store.exec('SELECT room_id, position, id, retry_key, kind, form, payload, removed, thread_root, target_position FROM room_messages ORDER BY room_id').toArray();
+  const before = rows();
+  migrate(store);
+  expect(rows()).toEqual(before);
+
+  store.script("INSERT INTO room_space (id, messages, bytes) SELECT 1, 0, 0 WHERE NOT EXISTS (SELECT 1 FROM room_space)");
+  const on = new Set(['read', 'event'] as const);
+  const one: Mark = { position: 1, id: 'c1' };
+  const about = (roomId: string, retryKey: string, target: Mark, what: RoomEvent) =>
+    event(store, 'o', { roomId, retryKey, originalKey: 'k1', content: { body: '', loci: [], re: null, audience: 1, target, event: what } }, ROOM_LIMITS, on, 2).body;
+  const edited = about('c', 'e1', one, { kind: 'edit', expected: one, body: 'better' });
+  about('c', 'e2', one, { kind: 'reaction', name: 'eyes', present: true });
+  expect(about('d', 'e3', { position: 1, id: 'd1' }, { kind: 'reaction', name: 'eyes', present: true })).toEqual({ error: 'forbidden' });
+  expect(readRoots(store, 'o', { roomId: 'c', limit: 100 }, on).body.roots).toMatchObject([{ mark: one, body: 'better', revision: edited.mark, reactions: [{ name: 'eyes', count: 1, mine: true }] }]);
 });

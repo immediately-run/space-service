@@ -236,17 +236,12 @@ it('S-SS-16: a mark that no message has is gone, and one of another list is refu
   expect((await roots(r)).text).toBe(FORBIDDEN);
 });
 
-it('S-SS-16: a row of the service that points into a thread is no message of it', async () => {
+it('S-SS-16: an event that points into a thread is no message of it', async () => {
   const t = await threads();
-  const { spaceId, id, owner, w, r, say, said, thread, summaryOf } = t;
+  const { spaceId, id, owner, w, r, say, said, thread, summaryOf, audienceRevision } = t;
   const a = await said(w, 'a');
   const reply = await said(r, 'reply', a);
-  // No verb writes such a row yet. Events will (IR-338), and the schema allows it already.
-  const event: Mark = { position: 3, id: 'event' };
-  await withCore(spaceId, (core) => {
-    core.store.exec("INSERT INTO room_messages (room_id, position, id, sender, ts, kind, form, payload, thread_root) VALUES (?, ?, ?, 'user:w', 1, ?, 1, ?, ?)", id, event.position, event.id, KIND.removed, JSON.stringify({ body: 'event' }), a.position).toArray();
-    core.store.exec('UPDATE rooms SET head = ? WHERE id = ?', event.position, id).toArray();
-  });
+  const event = (await api(spaceId, w, 'roomEvent', { roomId: id, audienceRevision, retryKey: 'like', target: a, event: { kind: 'reaction', name: 'like', present: true } })).body.mark as Mark;
   const after = await said(w, 'after', a);
   expect(after.position).toBe(event.position + 1);
   expect((await say(r, 'no', event)).body.error).toBe('gone');

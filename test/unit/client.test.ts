@@ -77,6 +77,12 @@ it('makes, manages, lists, declines and writes to a channel', async () => {
     if (!reply.ok) throw new Error(reply.error);
     expect(await owner.readRoots(roomId, { limit: 1 })).toMatchObject({ ok: true, roots: [{ mark: sent.mark, summary: { replies: 1 } }], last: sent.mark, more: false });
     expect(await owner.readThread(roomId, sent.mark)).toMatchObject({ ok: true, root: { mark: sent.mark }, messages: [{ body: 'also', re: sent.mark }], last: reply.mark, more: false });
+    const edit = (retryKey: string, body: string) => owner.channelEvent({ roomId, audienceRevision: 2, retryKey, target: sent.mark, event: { kind: 'edit', expected: sent.mark, body, originalKey: 'k' } });
+    const edited = await edit('e', 'hello');
+    if (!edited.ok) throw new Error(edited.error);
+    expect(await edit('e2', 'hey')).toEqual({ ok: false, error: 'conflict', revision: edited.mark });
+    await owner.channelEvent({ roomId, audienceRevision: 2, retryKey: 'like', target: sent.mark, event: { kind: 'reaction', name: 'like', present: true } });
+    expect(await owner.readRoots(roomId)).toMatchObject({ ok: true, roots: [{ mark: sent.mark, body: 'hello', revision: edited.mark, reactions: [{ name: 'like', count: 1, mine: true }] }] });
     expect(await owner.archivedComments()).toEqual({ ok: true, rooms: [], more: false });
   } finally {
     host.stop();
