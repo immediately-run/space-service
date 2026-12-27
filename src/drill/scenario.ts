@@ -7,7 +7,7 @@
 import type { FeedEvents, RevokedReason } from '../client/feedClient';
 import type { SpaceClient } from '../client/spaceClient';
 import type { Clock } from '../core/ports';
-import { CHANNEL_LOST_MS, ROLE, type Role } from '../core/protocol';
+import { CHANNEL_LOST_MS, ROLE, SPACE_KIND, type Role } from '../core/protocol';
 
 /** A feed as the scenario drives it. */
 export interface DrillFeed {
@@ -106,7 +106,7 @@ export async function runScenario(d: ScenarioDeps): Promise<Samples> {
 
   try {
     // One space; one owner, one writer, the rest readers.
-    await must(as(owner).create(), 'create');
+    await must(as(owner).create(SPACE_KIND.shared), 'create');
     await must(as(owner).setRole(writer, ROLE.writer), 'setRole writer');
     for (const uid of uids.slice(2)) await must(as(owner).setRole(uid, ROLE.reader), 'setRole reader');
 

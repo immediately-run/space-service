@@ -1,20 +1,20 @@
 // members.ts — who may do what in a space (STORE_PORTABILITY_SPEC §5.5.2; R-STORE-5, R-STORE-6).
 // The space's own database is the only authority: every decision that grants anything reads
-// these tables in the turn that acts on it. Each mutation is one transaction, the `everShared`
-// latch included — there is no trigger outside the database and no second store to disagree.
+// these tables in the turn that acts on it. Each mutation is one transaction, its check of the
+// kind included — there is no trigger outside the database and no second store to disagree.
 import type { Store } from './ports';
-import { ROLE, canWrite, type Role } from './protocol';
+import { ROLE, SPACE_KIND, type Role, type SpaceKind } from './protocol';
 
 export interface SpaceRow {
   owner: string;
   deleted: number;
-  ever_shared: number;
+  kind: SpaceKind;
   seq: number;
 }
 
 /** The space's row, or null before `create`. */
 export function spaceRow(store: Store): SpaceRow | null {
-  return store.exec<SpaceRow>('SELECT owner, deleted, ever_shared, seq FROM space').toArray()[0] ?? null;
+  return store.exec<SpaceRow>('SELECT owner, deleted, kind, seq FROM space').toArray()[0] ?? null;
 }
 
 /**
@@ -27,21 +27,26 @@ export function roleOf(store: Store, uid: string): Role | null {
   return store.exec<{ role: Role }>('SELECT role FROM members WHERE uid = ?', uid).toArray()[0]?.role ?? null;
 }
 
-/**
- * Whether anyone but the anchor owner can read the space. The latch alone does not say: a space
- * shared only with readers never sets it. This stands in for the space's own Shared mark, which
- * IR-71 adds; then this function reads that and nothing else changes.
- */
+/** Whether the space is Shared. It says so itself: who is in it at the moment does not matter. */
 export function isShared(store: Store): boolean {
-  return spaceRow(store)!.ever_shared === 1 || store.exec<{ n: number }>('SELECT COUNT(*) AS n FROM (SELECT 1 FROM members LIMIT 2)').one().n > 1;
+  return spaceRow(store)!.kind === SPACE_KIND.shared;
 }
 
 /** Create the space with `uid` as its anchor owner. False when it already exists. */
-export function create(store: Store, uid: string): boolean {
+export function create(store: Store, uid: string, kind: SpaceKind): boolean {
   return store.transaction(() => {
     if (spaceRow(store)) return false;
-    store.exec('INSERT INTO space (id, owner) VALUES (1, ?)', uid).toArray();
+    store.exec('INSERT INTO space (id, owner, kind) VALUES (1, ?, ?)', uid, kind).toArray();
     store.exec('INSERT INTO members (uid, role) VALUES (?, ?)', uid, ROLE.owner).toArray();
+    return true;
+  });
+}
+
+/** Make a Private space Shared, for good. It adds nobody. False when it already was Shared. */
+export function convertToShared(store: Store): boolean {
+  return store.transaction(() => {
+    if (isShared(store)) return false;
+    store.exec('UPDATE space SET kind = ?', SPACE_KIND.shared).toArray();
     return true;
   });
 }
@@ -54,17 +59,16 @@ export function list(store: Store): { uid: string; role: Role }[] {
 export type Effect = { uid: string; role: Role } | { uid: string; role: null };
 
 /**
- * Grant `uid` a role, or change the one it holds. The latch is set in this transaction whenever
- * the result is a write-capable member other than the anchor owner; it is never unset.
- * Returns the effect, null when nothing changed, or 'anchor' for a change to the anchor owner.
+ * Grant `uid` a role, or change the one it holds. Never makes a Private space Shared: that is the
+ * owner's own step. Returns the effect, null when nothing changed, 'anchor' for a change to the
+ * anchor owner, or 'private' when the space admits nobody else.
  */
-export function setRole(store: Store, uid: string, role: Role): Effect | null | 'anchor' {
+export function setRole(store: Store, uid: string, role: Role): Effect | null | 'anchor' | 'private' {
   return store.transaction(() => {
-    const space = spaceRow(store)!;
-    if (uid === space.owner) return role === ROLE.owner ? null : 'anchor';
+    if (uid === spaceRow(store)!.owner) return role === ROLE.owner ? null : 'anchor';
+    if (!isShared(store)) return 'private';
     const current = store.exec<{ role: Role }>('SELECT role FROM members WHERE uid = ?', uid).toArray()[0]?.role ?? null;
     if (current === role) return null;
-    if (canWrite(role)) store.exec('UPDATE space SET ever_shared = 1').toArray();
     store.exec('INSERT INTO members (uid, role) VALUES (?, ?) ON CONFLICT (uid) DO UPDATE SET role = excluded.role', uid, role).toArray();
     return { uid, role };
   });

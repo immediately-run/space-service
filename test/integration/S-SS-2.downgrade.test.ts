@@ -1,5 +1,5 @@
 // S-SS-2 — a role change reaches a live socket in the turn that commits it (§5.5.4 Revocation;
-// §9: "A membership transition, its latch set and its revocation push are one object turn").
+// §9: "A membership transition, its kind check and its revocation push are one object turn").
 import { expect, it } from 'vitest';
 import { CLOSE, FRAME } from '../../src/core/protocol';
 import { api, hello, newSpace } from '../lib/harness';

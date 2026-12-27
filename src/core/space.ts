@@ -24,6 +24,7 @@ import {
   fail,
   ok,
   parseCommit,
+  parseCreate,
   parseRead,
   parseRoomInfo,
   parseRoomRead,
@@ -70,7 +71,12 @@ export class SpaceCore {
   request(verb: Verb, claims: Claims, body: unknown): Reply {
     const { store } = this.ports;
     if (!live(claims, this.clock.now())) return FORBIDDEN;
-    if (verb === VERB.create) return members.create(store, claims.uid) ? ok({ seq: 0 }) : FORBIDDEN;
+    if (verb === VERB.create) {
+      // Anyone may create, so the body comes first and is refused alike whether the id is taken.
+      const q = parseCreate(body);
+      if (!q) return fail(ERROR.invalid);
+      return members.create(store, claims.uid, q.kind) ? ok({ seq: 0 }) : FORBIDDEN;
+    }
 
     const role = members.roleOf(store, claims.uid);
     if (!role) return FORBIDDEN;
@@ -83,7 +89,7 @@ export class SpaceCore {
         return file ? ok({ data: JSON.parse(file.data), rev: file.rev }) : fail(ERROR.notFound);
       }
       case VERB.members:
-        return ok({ members: members.list(store), everShared: members.spaceRow(store)!.ever_shared === 1 });
+        return ok({ members: members.list(store), kind: members.spaceRow(store)!.kind });
       case VERB.put:
       case VERB.delete:
       case VERB.commit: {
@@ -101,8 +107,17 @@ export class SpaceCore {
         if (!grant && !removal) return fail(ERROR.invalid);
         const effect = grant ? members.setRole(store, grant.uid, grant.role) : members.unshare(store, removal!.uid);
         if (effect === 'anchor') return fail(ERROR.invalid);
+        if (effect === 'private') return fail(ERROR.notShared);
         // The push and the close are this same turn (R-STORE-3).
         if (effect) feed.authorityChanged(this.ports, effect.uid, effect.role);
+        return ok({ seq: files.head(store) });
+      }
+      case VERB.convertSpaceToShared: {
+        // The anchor owner only; a co-owner is refused like anyone else.
+        if (members.spaceRow(store)!.owner !== claims.uid) return FORBIDDEN;
+        // Whoever is connected took the space for Private. Only the owner can be, and their
+        // clients connect again and read the kind anew.
+        if (members.convertToShared(store)) feed.authorityChanged(this.ports, claims.uid, role);
         return ok({ seq: files.head(store) });
       }
       case VERB.softDelete: {

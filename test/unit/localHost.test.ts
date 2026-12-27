@@ -53,7 +53,7 @@ it('a feed socket cannot tell a space that does not exist from one it may not en
   const { verb, probe } = await start(dir);
   const owner = await mint('user:owner');
   const stranger = await mint('user:stranger');
-  expect((await verb('real', 'create', owner)).status).toBe(200);
+  expect((await verb('real', 'create', owner, { kind: 'shared' })).status).toBe(200);
 
   const cases: Record<string, string[]> = {
     'a ping that is not the canonical bytes': ['{"type":"ping","x":1}'],
@@ -77,7 +77,7 @@ it('silence is closed at the same deadline, with no frame, whether or not the sp
   const dir = mkdtempSync(join(tmpdir(), 'space-service-'));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const { verb, probe } = await start(dir);
-  expect((await verb('real', 'create', await mint('user:owner'))).status).toBe(200);
+  expect((await verb('real', 'create', await mint('user:owner'), { kind: 'shared' })).status).toBe(200);
   const [absent, real] = await Promise.all([probe('absent', [], HELLO_TIMEOUT_MS + 1500), probe('real', [], HELLO_TIMEOUT_MS + 1500)]);
   expect(absent).toEqual({ got: [], close: [CLOSE.forbidden.code, CLOSE.forbidden.reason] });
   expect(real).toEqual(absent);
@@ -96,11 +96,19 @@ it('ids that differ only by case are different spaces in different files', async
   const { verb } = await start(dir);
   const one = await mint('user:one');
   const two = await mint('user:two');
-  expect((await verb('Space', 'create', one)).status).toBe(200);
-  expect((await verb('space', 'create', two)).status).toBe(200);
+  expect((await verb('Space', 'create', one, { kind: 'shared' })).status).toBe(200);
+  expect((await verb('space', 'create', two, { kind: 'shared' })).status).toBe(200);
   await verb('Space', 'put', one, { path: '/a', data: 'one' });
   expect((await verb('space', 'read', two, { path: '/a' })).status).toBe(404);
   expect((await verb('Space', 'read', two, { path: '/a' })).status).toBe(403);
+});
+
+it('a create without a kind makes no database', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'space-service-'));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const { verb } = await start(dir);
+  expect(await verb('none', 'create', await mint('user:owner'))).toEqual({ status: 400, body: { error: 'invalid' } });
+  expect(readdirSync(dir)).toEqual([]);
 });
 
 it("a space's database is open only while in use, and survives a restart of the host", async () => {
@@ -108,7 +116,7 @@ it("a space's database is open only while in use, and survives a restart of the 
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const owner = await mint('user:owner');
   const first = await start(dir);
-  expect((await first.verb('kept', 'create', owner)).status).toBe(200);
+  expect((await first.verb('kept', 'create', owner, { kind: 'shared' })).status).toBe(200);
   expect((await first.verb('kept', 'put', owner, { path: '/a', data: { n: 1 } })).body).toEqual({ seq: 1, rev: 1 });
 
   // No socket is on the space, so the first host holds no lock on its file: a second host on

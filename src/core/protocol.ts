@@ -67,6 +67,12 @@ export const isRole = (x: unknown): x is Role => x === ROLE.owner || x === ROLE.
 /** Whether a role may write files. */
 export const canWrite = (role: Role): boolean => role !== ROLE.reader;
 
+// ── Kinds ───────────────────────────────────────────────────────────────────────────────────
+
+/** `personal` is Private: only the anchor owner is in the space. A Shared space stays Shared. */
+export const SPACE_KIND = { personal: 'personal', shared: 'shared' } as const;
+export type SpaceKind = (typeof SPACE_KIND)[keyof typeof SPACE_KIND];
+
 // ── Errors ──────────────────────────────────────────────────────────────────────────────────
 
 export const ERROR = {
@@ -80,7 +86,7 @@ export const ERROR = {
   invalid: 'invalid',
   /** A granted caller read a path that holds no file, or commented first on one that holds nothing. */
   notFound: 'notFound',
-  /** The space is Private, so nobody else could read the message (R-MB-1). */
+  /** The space is Private, and the verb needs a Shared one: a new member, or a comment (R-MB-1). */
   notShared: 'notShared',
   /** A request named a mark that no message has any more. Carries `first` and `last` (R-MB-8). */
   gone: 'gone',
@@ -129,6 +135,7 @@ export const VERB = {
   members: 'members',
   setRole: 'setRole',
   unshare: 'unshare',
+  convertSpaceToShared: 'convertSpaceToShared',
   softDelete: 'softDelete',
   roomInfo: 'roomInfo',
   roomSend: 'roomSend',
@@ -252,6 +259,11 @@ function parseMoves(raw: unknown): Move[] | typeof ERROR.boundExceeded | null {
 
 export function parseRead(body: unknown): { path: string } | null {
   return isObject(body) && isPath(body.path) ? { path: body.path } : null;
+}
+
+/** A `create` body. The kind is never guessed. */
+export function parseCreate(body: unknown): { kind: SpaceKind } | null {
+  return isObject(body) && typeof body.kind === 'string' && Object.hasOwn(SPACE_KIND, body.kind) ? { kind: body.kind as SpaceKind } : null;
 }
 
 export function parseSetRole(body: unknown): { uid: string; role: Role } | null {

@@ -3,7 +3,7 @@
 // G-MB-7).
 import { expect, it } from 'vitest';
 import { MAX_MESSAGE_BYTES, RATE_WINDOW_MS, ROOM_LIMITS, type RoomLimits, type RoomMessage } from '../../src/core/protocol';
-import { api, newSpace, setClock } from '../lib/harness';
+import { api, newPrivateSpace, newSpace, setClock } from '../lib/harness';
 import { withCore } from '#host';
 
 const DOC = '/doc';
@@ -256,7 +256,7 @@ it('S-SS-10: of two reasons to refuse a comment, the answer is always the first'
   expect((await post(r, { subject: '/nothing' })).body.error).toBe('commentsOff');
   expect((await post(r, { re: stale })).body.error).toBe('commentsOff');
 
-  const alone = await newSpace();
+  const alone = await newPrivateSpace();
   await api(alone.spaceId, alone.owner, 'setCommentPolicy', { who: 'nobody' });
   expect((await api(alone.spaceId, alone.owner, 'roomSend', { subject: '/nothing', retryKey: 'k', body: 'x' })).body.error).toBe('notShared');
   // Who may set the policy comes before what they ask for.
