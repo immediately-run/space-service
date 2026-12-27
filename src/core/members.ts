@@ -3,18 +3,20 @@
 // these tables in the turn that acts on it. Each mutation is one transaction, its check of the
 // kind included — there is no trigger outside the database and no second store to disagree.
 import type { Store } from './ports';
-import { ROLE, SPACE_KIND, type Role, type SpaceKind } from './protocol';
+import { ROLE, SPACE_KIND, type Role, type SpaceKind, type SpacePurpose } from './protocol';
+import { joined, leaving } from './rights';
 
 export interface SpaceRow {
   owner: string;
   deleted: number;
   kind: SpaceKind;
+  purpose: SpacePurpose;
   seq: number;
 }
 
 /** The space's row, or null before `create`. */
 export function spaceRow(store: Store): SpaceRow | null {
-  return store.exec<SpaceRow>('SELECT owner, deleted, kind, seq FROM space').toArray()[0] ?? null;
+  return store.exec<SpaceRow>('SELECT owner, deleted, kind, purpose, seq FROM space').toArray()[0] ?? null;
 }
 
 /**
@@ -32,11 +34,17 @@ export function isShared(store: Store): boolean {
   return spaceRow(store)!.kind === SPACE_KIND.shared;
 }
 
+/** Membership can change without ever lifting a contact or proposal restriction. */
+export function isOrdinaryShared(store: Store): boolean {
+  const space = spaceRow(store);
+  return space?.kind === SPACE_KIND.shared && space.purpose === 'ordinary';
+}
+
 /** Create the space with `uid` as its anchor owner. False when it already exists. */
-export function create(store: Store, uid: string, kind: SpaceKind): boolean {
+export function create(store: Store, uid: string, kind: SpaceKind, purpose: SpacePurpose = 'ordinary'): boolean {
   return store.transaction(() => {
     if (spaceRow(store)) return false;
-    store.exec('INSERT INTO space (id, owner, kind) VALUES (1, ?, ?)', uid, kind).toArray();
+    store.exec('INSERT INTO space (id, owner, kind, purpose) VALUES (1, ?, ?, ?)', uid, kind, purpose).toArray();
     store.exec('INSERT INTO members (uid, role) VALUES (?, ?)', uid, ROLE.owner).toArray();
     return true;
   });
@@ -70,16 +78,18 @@ export function setRole(store: Store, uid: string, role: Role): Effect | null | 
     const current = store.exec<{ role: Role }>('SELECT role FROM members WHERE uid = ?', uid).toArray()[0]?.role ?? null;
     if (current === role) return null;
     store.exec('INSERT INTO members (uid, role) VALUES (?, ?) ON CONFLICT (uid) DO UPDATE SET role = excluded.role', uid, role).toArray();
+    if (current === null) joined(store, uid);
     return { uid, role };
   });
 }
 
-/** Remove `uid`'s membership. Null when it held none; 'anchor' for the anchor owner. */
+/** Remove `uid`'s membership, and what they were granted by name in any room. Null when it held none; 'anchor' for the anchor owner. */
 export function unshare(store: Store, uid: string): Effect | null | 'anchor' {
   return store.transaction(() => {
     if (uid === spaceRow(store)!.owner) return 'anchor';
     const held = store.exec('SELECT 1 AS x FROM members WHERE uid = ?', uid).toArray().length > 0;
     if (!held) return null;
+    leaving(store, uid);
     store.exec('DELETE FROM members WHERE uid = ?', uid).toArray();
     return { uid, role: null };
   });

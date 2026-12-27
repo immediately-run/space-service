@@ -70,6 +70,8 @@ export interface Config {
   TOKEN_PUBLIC_KEY_PEM?: string;
   /** The `aud` a token must carry. Absent, no token is accepted. */
   TOKEN_AUDIENCE?: string;
+  /** The parts of channels that are on, `read` and `send`, with a comma between. Absent, none is. */
+  CHANNELS?: string;
 }
 
 /** What a host hands the core. */

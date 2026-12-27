@@ -6,7 +6,7 @@
 // null, which every caller turns into the same `forbidden` (P7).
 import { importSPKI, jwtVerify } from 'jose';
 import type { Config } from './ports';
-import { MAX_UID_LENGTH } from './protocol';
+import { isUid } from './protocol';
 
 /** A verified token: who, and until when (epoch milliseconds). */
 export interface Claims {
@@ -40,7 +40,7 @@ export async function verifyToken(token: unknown, config: Config, at: number): P
       clockTolerance: 0,
     });
     const { sub, exp } = payload;
-    if (typeof sub !== 'string' || sub.length === 0 || sub.length > MAX_UID_LENGTH || typeof exp !== 'number') return null;
+    if (!isUid(sub) || typeof exp !== 'number') return null;
     return { uid: sub, exp: exp * 1000 };
   } catch {
     return null;

@@ -1,8 +1,12 @@
 // migrations.test.ts (Node only) — a space whose database is older than the code: the counts that
-// 0003 starts from are those of the messages already there, and 0004 takes no space for Private.
+// 0003 starts from are those of the messages already there, 0004 takes no space for Private, and 0005
+// leaves comments as they are.
 import { DatabaseSync } from 'node:sqlite';
 import { expect, it } from 'vitest';
+import { list } from '../../src/core/channels';
 import { migrate } from '../../src/core/db';
+import { create } from '../../src/core/members';
+import { archivedComments } from '../../src/core/rooms';
 import { MIGRATIONS } from '../../src/migrations/index';
 import { sqliteStore } from '../../src/local/store';
 
@@ -54,7 +58,36 @@ it('0004 makes every older space Shared, keeps its members and its tombstone, an
     const before = members();
     migrate(store);
     // `ever_shared` is gone: there is one answer to whether a space is Shared.
-    expect(store.exec('SELECT * FROM space').toArray()).toEqual([{ id: 1, owner: 'o', deleted, seq: 7, kind: 'shared' }]);
+    expect(store.exec('SELECT * FROM space').toArray()).toEqual([{ id: 1, owner: 'o', deleted, seq: 7, kind: 'shared', purpose: 'ordinary' }]);
     expect(members()).toEqual(before);
+  }
+});
+
+it('0005 leaves the comments of an older space as they are, archived ones too', () => {
+  const store = databaseAt(4);
+  store.script(`
+    INSERT INTO space (id, owner, deleted, seq, kind) VALUES (1, 'o', 0, 0, 'shared');
+    INSERT INTO members (uid, role) VALUES ('o', 'owner'), ('u', 'reader');
+    INSERT INTO rooms (id, subject, is_comments, created_by) VALUES ('a', '/a', 1, 'u'), ('b', '/b', 1, 'u');
+    INSERT INTO room_grants (room_id, grantee, mode) VALUES ('a', 'space', 'rw'), ('b', 'space', 'rw');
+    UPDATE rooms SET archived = 1 WHERE id = 'b';
+  `);
+  const rooms = () => store.exec('SELECT id, subject, is_comments, archived FROM rooms ORDER BY id').toArray();
+  const before = rooms();
+  migrate(store);
+  expect(rooms()).toEqual(before);
+  expect(store.exec('SELECT DISTINCT name, create_key, create_name FROM rooms').toArray()).toEqual([{ name: null, create_key: null, create_name: null }]);
+  const page = { after: '', limit: 50 };
+  expect(list(store, 'u', page, new Set(['read'])).body).toEqual({ channels: [], more: false });
+  expect(archivedComments(store, page).body).toEqual({ rooms: [{ id: 'b', subject: '/b', messages: 0, head: null }], more: false });
+});
+
+it('0006 preserves the purpose recorded by trusted provisioning', () => {
+  for (const purpose of ['contact', 'proposal'] as const) {
+    const store = databaseAt(6);
+    expect(create(store, 'o', 'shared', purpose)).toBe(true);
+    expect(store.exec('SELECT purpose FROM space').one()).toEqual({ purpose });
+    expect(list(store, 'o', { after: '', limit: 50 }, new Set(['read'])).body).toEqual({ error: 'notShared' });
+    expect(() => store.exec("UPDATE space SET purpose = 'ordinary'").toArray()).toThrow();
   }
 });

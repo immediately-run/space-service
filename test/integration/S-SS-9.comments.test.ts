@@ -2,7 +2,7 @@
 // the service's part of G-MB-3): contiguous positions, one durable result for each retry key, one
 // room for each document, and no silent gap for a reader.
 import { expect, it } from 'vitest';
-import { MAX_LOCI, MAX_LOCUS_LENGTH, MAX_MESSAGE_BYTES, PAYLOAD_FORMS, PAYLOAD_FORM, ROOM_READ_LIMIT, type Mark, type RoomMessage } from '../../src/core/protocol';
+import { MAX_LOCI, MAX_LOCUS_LENGTH, MAX_MESSAGE_BYTES, PAYLOAD_FORMS, ROOM_READ_LIMIT, type Mark, type RoomMessage } from '../../src/core/protocol';
 import { api, hello, mint, newPrivateSpace, newSpace, newSpaceId, setClock } from '../lib/harness';
 import { withCore } from '#host';
 
@@ -74,7 +74,7 @@ it('S-SS-9: a retry gets the first receipt, however late and whatever became of 
 it('S-SS-9: a message stored in an older form is still compared in that form (G-MB-2)', async () => {
   const { spaceId, r, send, read } = await commented();
   // A second form, as a later version would add one, with new messages still written in the first.
-  const next = PAYLOAD_FORM + 1;
+  const next = Math.max(...Object.keys(PAYLOAD_FORMS).map(Number)) + 1;
   PAYLOAD_FORMS[next] = {
     write: ({ body, loci }) => JSON.stringify([body, loci]),
     read(payload) {

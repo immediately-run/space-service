@@ -25,11 +25,23 @@ export function bearer(req: Request): string | null {
 /** The request's JSON body; `undefined` when it is absent, too large or not JSON. */
 export async function readBody(req: Request): Promise<unknown> {
   if (Number(req.headers.get('content-length') ?? 0) > MAX_BODY_BYTES) return undefined;
-  const text = await req.text();
-  if (text.length > MAX_BODY_BYTES) return undefined;
-  if (text === '') return {};
+  if (!req.body) return {};
+  const reader = req.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
+  let size = 0;
+  let text = '';
   try {
-    return JSON.parse(text) as unknown;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_BODY_BYTES) {
+        await reader.cancel();
+        return undefined;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return size === 0 ? {} : JSON.parse(text + decoder.decode()) as unknown;
   } catch {
     return undefined;
   }

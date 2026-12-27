@@ -34,6 +34,8 @@ export const ROOM_READ_BYTES = 1024 * 1024;
 export const ROOM_LIMITS = {
   /** One sender's `roomSend` requests in RATE_WINDOW_MS, retries included. */
   senderRate: 30,
+  /** One member's roomCreate requests per window, retries included. */
+  createRate: 30,
   /** One sender in one room: far below `roomMessages`, so nobody can close a document's comments. */
   senderRoomMessages: 500,
   senderMessages: 5_000,
@@ -45,9 +47,24 @@ export const ROOM_LIMITS = {
   roomMessages: 5_000,
   spaceMessages: 50_000,
   spaceBytes: 256 * 1024 * 1024,
+  /** Channels, the archived and the empty ones included (THREADED_CHAT_SPEC §2). */
+  spaceChannels: 100,
+  creatorChannels: 20,
+  /** Every explicit named grant counts, including one to the anchor owner. */
+  channelGrants: 100,
+  /** One person's changes to channels in RATE_WINDOW_MS; one that only takes a right away is free. */
+  changeRate: 10,
 };
 export type RoomLimits = typeof ROOM_LIMITS;
 export const RATE_WINDOW_MS = 60_000;
+/** A channel's name, as UTF-8 bytes once it is trimmed and in NFC. */
+export const MAX_CHANNEL_NAME_BYTES = 64;
+/** How many people one change to a channel may name. */
+export const CHANGE_BOUND = 100;
+/** One page of channels, or of archived comments. */
+export const ROOM_LIST_LIMIT = 50;
+/** What a caller is told to wait, in seconds, when a part of channels is switched off. */
+export const SWITCHED_OFF_RETRY_AFTER = 60;
 /** The largest request body either host reads. */
 export const MAX_BODY_BYTES = 32 * 1024 * 1024;
 /** A snapshot is sent as frames of about this many bytes of file data (always at least one file). */
@@ -71,6 +88,7 @@ export const canWrite = (role: Role): boolean => role !== ROLE.reader;
 
 /** `personal` is Private: only the anchor owner is in the space. A Shared space stays Shared. */
 export const SPACE_KIND = { personal: 'personal', shared: 'shared' } as const;
+export type SpacePurpose = 'ordinary' | 'contact' | 'proposal';
 export type SpaceKind = (typeof SPACE_KIND)[keyof typeof SPACE_KIND];
 
 // ── Errors ──────────────────────────────────────────────────────────────────────────────────
@@ -96,6 +114,10 @@ export const ERROR = {
   commentsOff: 'commentsOff',
   /** A new comment is over a limit. Carries `limit`, and `retryAfter` in seconds for the rate. */
   quotaExceeded: 'quotaExceeded',
+  /** Somebody can read the channel now whom the sender was not shown; nothing was stored (R-TC-1). */
+  audienceChanged: 'audienceChanged',
+  /** This part of channels is switched off here. Carries `retryAfter` in seconds. */
+  unavailable: 'unavailable',
   /** The host failed; nothing about the request or the space. */
   internal: 'internal',
 } as const;
@@ -112,6 +134,8 @@ const HTTP_STATUS: Record<ErrorCode, number> = {
   tooLarge: 413,
   commentsOff: 403,
   quotaExceeded: 429,
+  audienceChanged: 409,
+  unavailable: 503,
   internal: 500,
 };
 
@@ -143,6 +167,13 @@ export const VERB = {
   roomRemove: 'roomRemove',
   commentPolicy: 'commentPolicy',
   setCommentPolicy: 'setCommentPolicy',
+  archivedComments: 'archivedComments',
+  roomCreate: 'roomCreate',
+  roomManage: 'roomManage',
+  roomSelf: 'roomSelf',
+  roomList: 'roomList',
+  roomReaders: 'roomReaders',
+  roomAdminInfo: 'roomAdminInfo',
 } as const;
 export type Verb = (typeof VERB)[keyof typeof VERB];
 export const isVerb = (x: string): x is Verb => Object.hasOwn(VERB, x);
@@ -173,7 +204,7 @@ const wellFormed = (s: string): boolean => {
   }
 };
 const isPath = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && !x.includes('\0') && byteLength(x) <= MAX_PATH_BYTES && wellFormed(x);
-const isUid = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && x.length <= MAX_UID_LENGTH && wellFormed(x);
+export const isUid = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && x.length <= MAX_UID_LENGTH && !x.includes('\0') && wellFormed(x);
 
 /** `opId` is optional: undefined when absent, null when malformed. */
 function opIdOf(body: Record<string, unknown>): string | undefined | null {
@@ -263,7 +294,7 @@ export function parseRead(body: unknown): { path: string } | null {
 
 /** A `create` body. The kind is never guessed. */
 export function parseCreate(body: unknown): { kind: SpaceKind } | null {
-  return isObject(body) && typeof body.kind === 'string' && Object.hasOwn(SPACE_KIND, body.kind) ? { kind: body.kind as SpaceKind } : null;
+  return isObject(body) && onlyFields(body, 'kind') && typeof body.kind === 'string' && Object.hasOwn(SPACE_KIND, body.kind) ? { kind: body.kind as SpaceKind } : null;
 }
 
 export function parseSetRole(body: unknown): { uid: string; role: Role } | null {
@@ -305,6 +336,8 @@ export interface Content {
   loci: string[];
   /** The message this one answers. */
   re: Mark | null;
+  /** In a channel, the revision of the audience that the sender was shown (R-TC-1). */
+  audience?: number;
 }
 
 /** One canonical form of a message's content: `write` gives its only text, `read` takes it back. */
@@ -317,7 +350,7 @@ export interface PayloadForm {
  * The canonical forms by number: JSON with sorted keys and no key for what is absent. **A form is
  * never edited once merged**, because a stored message is compared in the form it was stored in; a
  * change is a new number. protocol.test.ts holds the bytes of each. PAYLOAD_FORM is the one new
- * messages get.
+ * comments get, and CHANNEL_FORM the one for messages in a channel.
  */
 export const PAYLOAD_FORMS: Record<number, PayloadForm> = {
   1: {
@@ -327,8 +360,16 @@ export const PAYLOAD_FORMS: Record<number, PayloadForm> = {
       return { body, loci, re };
     },
   },
+  2: {
+    write: ({ audience, body }) => JSON.stringify({ audience, body }),
+    read(payload) {
+      const { audience, body } = JSON.parse(payload) as { audience: number; body: string };
+      return { audience, body, loci: [], re: null };
+    },
+  },
 };
 export const PAYLOAD_FORM = 1;
+export const CHANNEL_FORM = 2;
 
 /** A message as `roomRead` answers it. */
 export interface RoomMessage {
@@ -355,7 +396,7 @@ const isToken = (x: unknown, max: number): x is string => typeof x === 'string' 
 const isRoomId = (x: unknown): x is string => isToken(x, 64);
 
 function parseMark(x: unknown): Mark | null {
-  return isObject(x) && isSeq(x.position) && x.position > 0 && isToken(x.id, 64) ? { position: x.position, id: x.id } : null;
+  return isObject(x) && onlyFields(x, 'position', 'id') && isSeq(x.position) && x.position > 0 && isToken(x.id, 64) ? { position: x.position, id: x.id } : null;
 }
 
 export interface RoomInfoQuery {
@@ -371,22 +412,27 @@ export function parseRoomInfo(body: unknown): RoomInfoQuery | null {
   return checkMark && { subject: body.subject, checkMark };
 }
 
-export interface RoomSend {
-  subject: string;
-  retryKey: string;
-  content: Content;
-}
+/** To a document's comments by its path, or to a channel by its id. */
+export type RoomSend = { retryKey: string; content: Content } & ({ subject: string } | { roomId: string });
 
-const SEND_FIELDS = new Set(['subject', 'retryKey', 'body', 'loci', 're']);
+const onlyFields = (x: Record<string, unknown>, ...fields: string[]): boolean => Object.keys(x).every((k) => fields.includes(k));
 
 /**
- * A `roomSend` body: `{ subject, retryKey, body, loci?, re? }`, and no other field. A field this
- * version does not know would be lost behind a receipt that says the message is stored, so a
- * newer caller is refused instead. `kind` is the service's to say.
+ * A `roomSend` body: `{ subject, retryKey, body, loci?, re? }` for a comment, or `{ roomId,
+ * audienceRevision, retryKey, body }` for a channel, and no other field. A field this version does
+ * not know would be lost behind a receipt that says the message is stored, so a newer caller is
+ * refused instead. `kind` is the service's to say.
  */
 export function parseRoomSend(body: unknown): RoomSend | typeof ERROR.tooLarge | null {
-  if (!isObject(body) || !isDocumentPath(body.subject) || !isToken(body.retryKey, MAX_RETRY_KEY_LENGTH) || !Object.keys(body).every((k) => SEND_FIELDS.has(k))) return null;
+  if (!isObject(body) || !isToken(body.retryKey, MAX_RETRY_KEY_LENGTH)) return null;
   if (typeof body.body !== 'string' || body.body === '' || !wellFormed(body.body)) return null;
+  if (body.roomId !== undefined) {
+    if (!onlyFields(body, 'roomId', 'audienceRevision', 'retryKey', 'body') || !isRoomId(body.roomId) || !isSeq(body.audienceRevision)) return null;
+    const content: Content = { body: body.body, loci: [], re: null, audience: body.audienceRevision };
+    if (byteLength(PAYLOAD_FORMS[CHANNEL_FORM].write(content)) > MAX_MESSAGE_BYTES) return ERROR.tooLarge;
+    return { roomId: body.roomId, retryKey: body.retryKey, content };
+  }
+  if (!isDocumentPath(body.subject) || !onlyFields(body, 'subject', 'retryKey', 'body', 'loci', 're')) return null;
   const loci = body.loci ?? [];
   if (!Array.isArray(loci) || loci.length > MAX_LOCI || !loci.every((l): l is string => isToken(l, MAX_LOCUS_LENGTH))) return null;
   const re = body.re === undefined || body.re === null ? null : parseMark(body.re);
@@ -404,7 +450,7 @@ export interface RoomRemoval {
 }
 
 export function parseRoomRemove(body: unknown): RoomRemoval | null {
-  if (!isObject(body) || !isRoomId(body.roomId)) return null;
+  if (!isObject(body) || !onlyFields(body, 'roomId', 'mark', 'retryKey') || !isRoomId(body.roomId)) return null;
   const mark = parseMark(body.mark);
   if (!mark) return null;
   if (body.retryKey === undefined) return { roomId: body.roomId, mark };
@@ -425,7 +471,7 @@ export interface RoomReadQuery {
 }
 
 export function parseRoomRead(body: unknown): RoomReadQuery | null {
-  if (!isObject(body) || !isRoomId(body.roomId) || (body.after !== undefined && body.at !== undefined)) return null;
+  if (!isObject(body) || !onlyFields(body, 'roomId', 'after', 'at', 'limit') || !isRoomId(body.roomId) || (body.after !== undefined && body.at !== undefined)) return null;
   const limit = body.limit ?? ROOM_READ_LIMIT;
   if (!isSeq(limit) || limit < 1 || limit > ROOM_READ_LIMIT) return null;
   const q: RoomReadQuery = { roomId: body.roomId, limit };
@@ -436,6 +482,141 @@ export function parseRoomRead(body: unknown): RoomReadQuery | null {
     q[key] = mark;
   }
   return q;
+}
+
+// ── Channels: named rooms about no document (THREADED_CHAT_SPEC §2) ─────────────────────────
+
+/** The parts of channels a service switches on, each by itself (THREADED_CHAT_SPEC §7.3). */
+export const CHANNEL_PART = { read: 'read', send: 'send' } as const;
+export type ChannelPart = (typeof CHANNEL_PART)[keyof typeof CHANNEL_PART];
+/** What the setting switches on. A name it does not know switches nothing on. */
+export const channelParts = (setting: string | undefined): ReadonlySet<ChannelPart> => new Set(Object.values(CHANNEL_PART).filter((part) => setting?.split(',').some((s) => s.trim() === part)));
+
+/** What somebody may do in a room: read, or read and write. */
+export const RIGHT = { read: 'r', write: 'rw' } as const;
+export type Right = (typeof RIGHT)[keyof typeof RIGHT];
+/** The most a restricted person may do in it. */
+export const CEILING = { read: 'r', none: 'none' } as const;
+export type Ceiling = (typeof CEILING)[keyof typeof CEILING];
+
+/** One change to a channel's settings. A grant is to everybody in the space, or to people by name. */
+export type ChannelChange =
+  | { op: 'rename'; name: string }
+  | { op: 'grant'; to: 'everyone' | string[]; right: Right }
+  | { op: 'withdraw'; from: 'everyone' | string[] }
+  | { op: 'restrict'; uids: string[]; ceiling: Ceiling }
+  | { op: 'unrestrict'; uids: string[] }
+  | { op: 'archive' };
+
+/** A channel as `roomList` answers it. To a member who cannot read it, it is an id and a name. */
+export interface ChannelRow {
+  id: string;
+  name: string;
+  right?: Right;
+  mayManage?: boolean;
+  revision?: number;
+  audienceRevision?: number;
+  /** The last message's mark; null for an empty channel. */
+  head?: Mark | null;
+  archived?: true;
+}
+
+/** Comments that are off their document's path, for the anchor owner to find and remove. */
+export interface ArchivedComments {
+  id: string;
+  /** The last document they were about. */
+  subject: string;
+  /** How many are not removed. */
+  messages: number;
+  head: Mark | null;
+}
+
+/** The name in the one form it is stored and compared in, or null. */
+function channelName(x: unknown): string | null {
+  if (typeof x !== 'string' || !wellFormed(x)) return null;
+  const name = x.normalize('NFC').trim();
+  return name !== '' && byteLength(name) <= MAX_CHANNEL_NAME_BYTES && !/[\p{Cc}\p{Bidi_Control}]/u.test(name) ? name : null;
+}
+
+export interface RoomCreate {
+  createKey: string;
+  name: string;
+}
+
+export function parseRoomCreate(body: unknown): RoomCreate | null {
+  if (!isObject(body) || !onlyFields(body, 'createKey', 'name') || !isToken(body.createKey, MAX_RETRY_KEY_LENGTH)) return null;
+  const name = channelName(body.name);
+  return name === null ? null : { createKey: body.createKey, name };
+}
+
+/** Up to CHANGE_BOUND people, each once. */
+const areUids = (x: unknown): x is string[] => Array.isArray(x) && x.length > 0 && x.length <= CHANGE_BOUND && x.every(isUid) && new Set(x).size === x.length;
+const isGrantee = (x: unknown): x is 'everyone' | string[] => x === 'everyone' || areUids(x);
+
+function parseChannelChange(x: unknown): ChannelChange | null {
+  if (!isObject(x)) return null;
+  switch (x.op) {
+    case 'rename': {
+      const name = channelName(x.name);
+      return onlyFields(x, 'op', 'name') && name !== null ? { op: x.op, name } : null;
+    }
+    case 'grant':
+      return onlyFields(x, 'op', 'to', 'right') && isGrantee(x.to) && (x.right === RIGHT.read || x.right === RIGHT.write) ? { op: x.op, to: x.to, right: x.right } : null;
+    case 'withdraw':
+      return onlyFields(x, 'op', 'from') && isGrantee(x.from) ? { op: x.op, from: x.from } : null;
+    case 'restrict':
+      return onlyFields(x, 'op', 'uids', 'ceiling') && areUids(x.uids) && (x.ceiling === CEILING.read || x.ceiling === CEILING.none) ? { op: x.op, uids: x.uids, ceiling: x.ceiling } : null;
+    case 'unrestrict':
+      return onlyFields(x, 'op', 'uids') && areUids(x.uids) ? { op: x.op, uids: x.uids } : null;
+    case 'archive':
+      return onlyFields(x, 'op') ? { op: x.op } : null;
+    default:
+      return null;
+  }
+}
+
+export interface RoomManage {
+  roomId: string;
+  /** The settings' revision that the change was decided on. */
+  revision: number;
+  change: ChannelChange;
+}
+
+export function parseRoomManage(body: unknown): RoomManage | null {
+  if (!isObject(body) || !onlyFields(body, 'roomId', 'revision', 'change') || !isRoomId(body.roomId) || !isSeq(body.revision)) return null;
+  const change = parseChannelChange(body.change);
+  return change && { roomId: body.roomId, revision: body.revision, change };
+}
+
+export interface RoomSelf {
+  roomId: string;
+  change?: { declined: boolean; revision: number };
+}
+
+export function parseRoomSelf(body: unknown): RoomSelf | null {
+  if (!isObject(body) || !onlyFields(body, 'roomId', 'change') || !isRoomId(body.roomId)) return null;
+  const { roomId, change } = body;
+  if (change === undefined) return { roomId };
+  if (!isObject(change) || !onlyFields(change, 'declined', 'revision') || typeof change.declined !== 'boolean' || !isSeq(change.revision)) return null;
+  return { roomId, change: { declined: change.declined, revision: change.revision } };
+}
+
+/** The body of `roomReaders` and `roomAdminInfo`. */
+export function parseRoomId(body: unknown): { roomId: string } | null {
+  return isObject(body) && onlyFields(body, 'roomId') && isRoomId(body.roomId) ? { roomId: body.roomId } : null;
+}
+
+/** One page of rooms in the order of their ids, after `after`. */
+export interface RoomPageQuery {
+  after: string;
+  limit: number;
+}
+
+export function parseRoomPage(body: unknown): RoomPageQuery | null {
+  if (!isObject(body) || !onlyFields(body, 'after', 'limit')) return null;
+  const { after, limit = ROOM_LIST_LIMIT } = body;
+  if ((after !== undefined && !isRoomId(after)) || !isSeq(limit) || limit < 1 || limit > ROOM_LIST_LIMIT) return null;
+  return { after: after ?? '', limit };
 }
 
 // ── The feed: one WebSocket per mounted space ───────────────────────────────────────────────

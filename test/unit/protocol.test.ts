@@ -5,8 +5,10 @@ import {
   FRAME,
   MAX_FILE_SIZE,
   MAX_PATH_BYTES,
+  CHANNEL_FORM,
   PAYLOAD_FORM,
   PAYLOAD_FORMS,
+  channelParts,
   accessFrame,
   deltaFrame,
   helloFrame,
@@ -41,6 +43,21 @@ it('writes a comment’s content as exactly these bytes, for ever', () => {
     expect(PAYLOAD_FORMS[1].read(bytes)).toEqual(content);
   }
   expect(PAYLOAD_FORM).toBe(1);
+});
+
+it('writes a channel message’s content as exactly these bytes, for ever', () => {
+  // As above: a failure here asks for a form with the next number.
+  const content: Content = { body: 'é "hi"', loci: [], re: null, audience: 3 };
+  expect(PAYLOAD_FORMS[2].write(content)).toBe('{"audience":3,"body":"é \\"hi\\""}');
+  expect(PAYLOAD_FORMS[2].read(PAYLOAD_FORMS[2].write(content))).toEqual(content);
+  expect(CHANNEL_FORM).toBe(2);
+});
+
+it('switches on the parts of channels that are named, and nothing for a name it does not know', () => {
+  const on = (setting?: string) => [...channelParts(setting)];
+  for (const none of [undefined, '', 'reads', 'all', 'true', 'READ']) expect(on(none), String(none)).toEqual([]);
+  expect(on('send')).toEqual(['send']);
+  expect(on(' send, read ,later')).toEqual(['read', 'send']);
 });
 
 it('refuses malformed writes', () => {

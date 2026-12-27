@@ -30,11 +30,18 @@ it('S-SS-3: softDelete sends revoked to every socket, and a new hello is forbidd
     expect(await after.next()).toEqual({ type: FRAME.forbidden });
     expect(await never.next()).toEqual({ type: FRAME.forbidden });
     expect((await after.closed).code).toBe((await never.closed).code);
-    for (const verb of ['read', 'put', 'members', 'setRole', 'convertSpaceToShared', 'softDelete', 'create'] as const) {
-      const res = await api(spaceId, token, verb, { path: '/kept', data: 1, uid: 'user:z', role: 'reader', kind: 'shared' });
+    for (const verb of ['read', 'put', 'members', 'setRole', 'convertSpaceToShared', 'softDelete'] as const) {
+      const fields = { path: '/kept', data: 1, uid: 'user:z', role: 'reader' };
+      const res = await api(spaceId, token, verb, fields);
       expect(res.status, verb).toBe(403);
-      if (verb !== 'create') expect(res.text).toBe((await api(nowhere, token, verb, { path: '/kept', data: 1, uid: 'user:z', role: 'reader' })).text);
+      expect(res.text).toBe((await api(nowhere, token, verb, fields)).text);
     }
+    // A valid creation cannot reuse a tombstone. A malformed one reveals no existence information.
+    expect((await api(spaceId, token, 'create', { kind: 'shared' })).status).toBe(403);
+    const malformed = { path: '/kept', data: 1, uid: 'user:z', role: 'reader', kind: 'shared' };
+    const refused = await api(spaceId, token, 'create', malformed);
+    expect(refused.status).toBe(400);
+    expect(await api(nowhere, token, 'create', malformed)).toEqual(refused);
   }
   // The id is not reusable by anyone.
   expect((await api(spaceId, await mint('user:someone-else'), 'create', { kind: 'shared' })).status).toBe(403);
