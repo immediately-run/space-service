@@ -50,7 +50,12 @@ it('writes a channel message’s content as exactly these bytes, for ever', () =
   const content: Content = { body: 'é "hi"', loci: [], re: null, audience: 3 };
   expect(PAYLOAD_FORMS[2].write(content)).toBe('{"audience":3,"body":"é \\"hi\\""}');
   expect(PAYLOAD_FORMS[2].read(PAYLOAD_FORMS[2].write(content))).toEqual(content);
-  expect(CHANNEL_FORM).toBe(2);
+  // Since threads: the same bytes for a message that answers nothing.
+  expect(PAYLOAD_FORMS[3].write(content)).toBe(PAYLOAD_FORMS[2].write(content));
+  const reply: Content = { ...content, re: { position: 7, id: 'a' } };
+  expect(PAYLOAD_FORMS[3].write(reply)).toBe('{"audience":3,"body":"é \\"hi\\"","re":{"id":"a","position":7}}');
+  for (const c of [content, reply]) expect(PAYLOAD_FORMS[3].read(PAYLOAD_FORMS[3].write(c))).toEqual(c);
+  expect(CHANNEL_FORM).toBe(3);
 });
 
 it('switches on the parts of channels that are named, and nothing for a name it does not know', () => {

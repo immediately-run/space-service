@@ -2,7 +2,8 @@
 // which the first comment creates; every member may read it and write to it. A channel is a room
 // with a name and readers of its own (channels.ts). The service gives each message the next
 // position in its room, answers a retry with the first receipt, and tells a reader when what they
-// had read is no longer there. A message can be removed; its place stays.
+// had read is no longer there. A message can be removed; its place stays. In a channel a message is
+// also in a thread (threads.ts), which has no order of its own.
 //
 // Rooms are apart from files: nothing here changes a file, takes a `seq` or reaches the feed.
 // The caller's membership was read from the space's tables in this same turn (space.ts).
@@ -40,9 +41,13 @@ import {
   type RoomReadQuery,
   type RoomRemoval,
   type RoomSend,
+  type RootsQuery,
+  type ThreadQuery,
+  type ThreadRoot,
   type Who,
 } from './protocol';
 import { isAnchor, rightOf } from './rights';
+import { replied, summary, unreplied } from './threads';
 
 interface RoomRow {
   id: string;
@@ -68,10 +73,16 @@ interface MessageRow {
   form: number;
   payload: string | null;
   removed: number;
+  /** The position and the id of the root of its thread; null outside channels and for the service's own. */
+  thread_root: number | null;
+  root_id: string | null;
+  /** On a root, its replies that are not removed. */
+  replies: number;
 }
 
 const ROOM = 'SELECT id, subject, is_comments, audience, head, archived, messages, created_by FROM rooms';
-const MESSAGE = 'SELECT room_id, position, id, sender, ts, retry_key, kind, form, payload, removed FROM room_messages';
+const MESSAGE = `SELECT room_id, position, id, sender, ts, retry_key, kind, form, payload, removed, thread_root, replies,
+  (SELECT id FROM room_messages r WHERE r.room_id = m.room_id AND r.position = m.thread_root) AS root_id FROM room_messages m`;
 
 /** The live comment room of a document, or null. */
 function commentRoom(store: Store, subject: string): RoomRow | null {
@@ -106,13 +117,16 @@ export function ends(store: Store, roomId: string): { first?: Mark; last?: Mark 
   return first ? { first: markOf(first), last: markOf(end('DESC')) } : {};
 }
 
+/** The thread a new message goes to: the root it replies to, one of its own, or none. */
+type Thread = number | 'own' | null;
+
 /** Store a message at the room's next position. */
-function append(store: Store, roomId: string, m: { sender: string; ts: number; retryKey: string | null; kind: Kind; form: number; content: Content }): Mark {
+function append(store: Store, roomId: string, m: { sender: string; ts: number; retryKey: string | null; kind: Kind; form: number; content: Content; thread: Thread }): Mark {
   const position = store.exec<{ head: number }>('SELECT head FROM rooms WHERE id = ?', roomId).one().head + 1;
   const mark: Mark = { position, id: crypto.randomUUID() };
   store
     .exec(
-      'INSERT INTO room_messages (room_id, position, id, sender, ts, retry_key, kind, form, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO room_messages (room_id, position, id, sender, ts, retry_key, kind, form, payload, thread_root) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       roomId,
       position,
       mark.id,
@@ -122,8 +136,10 @@ function append(store: Store, roomId: string, m: { sender: string; ts: number; r
       m.kind,
       m.form,
       PAYLOAD_FORMS[m.form].write(m.content),
+      m.thread === 'own' ? position : m.thread,
     )
     .toArray();
+  if (typeof m.thread === 'number') replied(store, roomId, m.thread, m.sender, position);
   store.exec('UPDATE rooms SET head = ? WHERE id = ?', position, roomId).toArray();
   return mark;
 }
@@ -208,6 +224,7 @@ const receipt = (m: { room_id: string; position: number; id: string; removed: nu
 /** Where a new message goes: the room, and `open` for its id, which may first have to make the room. */
 interface Destination {
   room: RoomRow | null;
+  thread: Thread;
   open(): string;
 }
 
@@ -219,20 +236,37 @@ function toDocument(store: Store, uid: string, role: Role, subject: string, re: 
   const room = commentRoom(store, subject);
   if (!room && !files.exists(store, subject)) return fail(ERROR.notFound);
   if (re && !(room && messageAt(store, room.id, re))) return fail(ERROR.gone, room ? { ...ends(store, room.id) } : {});
-  return { room, open: () => room?.id ?? createCommentRoom(store, subject, uid) };
+  return { room, thread: null, open: () => room?.id ?? createCommentRoom(store, subject, uid) };
+}
+
+/**
+ * The thread that a reply to `re` joins, or null when nobody can answer it: a message that is not in
+ * this channel, was removed, is the service's own, or stands in a thread whose root was removed.
+ */
+function threadOf(store: Store, roomId: string, re: Mark): number | null {
+  const parent = messageAt(store, roomId, re);
+  if (!parent || parent.removed || parent.kind !== KIND.message || parent.thread_root === null) return null;
+  return store.exec<{ removed: number }>('SELECT removed FROM room_messages WHERE room_id = ? AND position = ?', roomId, parent.thread_root).one().removed ? null : parent.thread_root;
 }
 
 /**
  * A channel. The right to write comes before the audience: every member can learn a channel's id,
  * and somebody who cannot read it must not see from the answers when its readers change.
  */
-function toChannel(store: Store, uid: string, roomId: string, audience: number | undefined, on: ReadonlySet<ChannelPart>): Destination | Reply {
+function toChannel(store: Store, uid: string, roomId: string, { audience, re }: Content, on: ReadonlySet<ChannelPart>): Destination | Reply {
   const room = roomById(store, roomId);
   // A document's comments are not written by their room's id: that would pass by who may comment.
   if (!room || room.is_comments || rightOf(store, room, uid) !== RIGHT.write) return FORBIDDEN;
   if (!on.has(CHANNEL_PART.send)) return SWITCHED_OFF;
   if (audience !== room.audience) return fail(ERROR.audienceChanged);
-  return { room, open: () => room.id };
+  const thread = re ? threadOf(store, room.id, re) : 'own';
+  return thread === null ? fail(ERROR.gone, { ...ends(store, room.id) }) : { room, thread, open: () => room.id };
+}
+
+/** Whether a retry sends what is stored, in the form it is stored in: one from before threads has no place for `re`. */
+function isSame(stored: string | null, form: number, content: Content): boolean {
+  const { write, read } = PAYLOAD_FORMS[form];
+  return stored !== null && write(content) === stored && (read(stored).re === null) === (content.re === null);
 }
 
 /**
@@ -254,11 +288,11 @@ export function send(store: Store, uid: string, role: Role, q: RoomSend, limits:
       // A document may have been renamed since, so any path is the same place. A channel is not.
       const here = 'roomId' in q ? room.is_comments === 0 && q.roomId === room.id : room.is_comments === 1;
       // Nothing is compared with a removed message: a conflict would invite posting it again.
-      const same = here && (before.removed || PAYLOAD_FORMS[before.form].write(q.content) === before.payload);
+      const same = here && (before.removed || isSame(before.payload, before.form, q.content));
       return same ? receipt(before) : fail(ERROR.conflict);
     }
 
-    const to = 'roomId' in q ? toChannel(store, uid, q.roomId, q.content.audience, on) : toDocument(store, uid, role, q.subject, q.content.re);
+    const to = 'roomId' in q ? toChannel(store, uid, q.roomId, q.content, on) : toDocument(store, uid, role, q.subject, q.content.re);
     if ('status' in to) return to;
 
     const form = 'roomId' in q ? CHANNEL_FORM : PAYLOAD_FORM;
@@ -267,7 +301,7 @@ export function send(store: Store, uid: string, role: Role, q: RoomSend, limits:
     if (limit) return fail(ERROR.quotaExceeded, { limit });
 
     const roomId = to.open();
-    const mark = append(store, roomId, { sender: uid, ts: now, retryKey: q.retryKey, kind: KIND.message, form, content: q.content });
+    const mark = append(store, roomId, { sender: uid, ts: now, retryKey: q.retryKey, kind: KIND.message, form, content: q.content, thread: to.thread });
     count(store, roomId, uid, bytes, 1);
     return ok({ roomId, mark });
   });
@@ -293,7 +327,8 @@ export function remove(store: Store, uid: string, q: RoomRemoval, now: number): 
 
     store.exec('UPDATE room_messages SET payload = NULL, removed = 1 WHERE room_id = ? AND position = ?', room.id, m.position).toArray();
     count(store, room.id, m.sender, byteLength(m.payload), -1);
-    append(store, room.id, { sender: uid, ts: now, retryKey: null, kind: KIND.removed, form: PAYLOAD_FORM, content: { body: 'Message removed', loci: [], re: markOf(m) } });
+    if (m.thread_root !== null && m.thread_root !== m.position) unreplied(store, room.id, m.thread_root, m.sender);
+    append(store, room.id, { sender: uid, ts: now, retryKey: null, kind: KIND.removed, form: PAYLOAD_FORM, content: { body: 'Message removed', loci: [], re: markOf(m) }, thread: null });
     return ok();
   });
 }
@@ -374,9 +409,31 @@ function shown(m: MessageRow, uid: string): RoomMessage {
     body: c?.body ?? '',
     ...(c?.loci.length ? { loci: c.loci } : {}),
     ...(c?.re ? { re: markOf(c.re) } : {}),
+    ...(m.root_id !== null && m.root_id !== m.id ? { root: { position: m.thread_root!, id: m.root_id } } : {}),
     ...(m.removed ? { removed: true as const } : {}),
     ...(m.sender === uid && m.retry_key !== null ? { retryKey: m.retry_key } : {}),
   };
+}
+
+const gone = (store: Store, roomId: string): Reply => ok({ gone: true, ...ends(store, roomId) });
+
+/** Room for the names and marks around a page. */
+const AROUND_BYTES = 512;
+
+/**
+ * As many of the rows as one answer holds, but always the first: `limit` of them, and with `beside`
+ * no more than ROOM_READ_BYTES as they are sent. One row above the limit says that there are more.
+ */
+function fit<T>(rows: MessageRow[], limit: number, show: (row: MessageRow) => T, beside?: unknown): { page: T[]; more: boolean } {
+  const page: T[] = [];
+  let bytes = AROUND_BYTES + (beside === undefined ? 0 : byteLength(JSON.stringify(beside)));
+  for (const row of rows.slice(0, limit)) {
+    const next = show(row);
+    bytes += byteLength(JSON.stringify(next)) + 1;
+    if (page.length && bytes > ROOM_READ_BYTES) break;
+    page.push(next);
+  }
+  return { page, more: rows.length > page.length };
 }
 
 /** The next messages in order, or `gone` when the caller's mark names none (R-MB-8). */
@@ -384,21 +441,61 @@ export function read(store: Store, uid: string, q: RoomReadQuery, on: ReadonlySe
   const room = readableRoom(store, q.roomId, uid);
   if (!room) return FORBIDDEN;
   if (!room.is_comments && !on.has(CHANNEL_PART.read)) return SWITCHED_OFF;
-  const gone = (): Reply => ok({ gone: true, ...ends(store, room.id) });
   if (q.at) {
     const one = messageAt(store, room.id, q.at);
-    return one ? ok({ messages: [shown(one, uid)], more: false }) : gone();
+    return one ? ok({ messages: [shown(one, uid)], more: false }) : gone(store, room.id);
   }
-  if (q.after && !messageAt(store, room.id, q.after)) return gone();
+  if (q.after && !messageAt(store, room.id, q.after)) return gone(store, room.id);
 
-  const rows = store.exec<MessageRow>(`${MESSAGE} WHERE room_id = ? AND position > ? ORDER BY position LIMIT ?`, room.id, q.after?.position ?? 0, q.limit).toArray();
-  const messages: RoomMessage[] = [];
-  let bytes = 0;
-  for (const row of rows) {
-    bytes += row.payload === null ? 0 : byteLength(row.payload);
-    if (messages.length && bytes > ROOM_READ_BYTES) break;
-    messages.push(shown(row, uid));
-  }
-  const last = messages[messages.length - 1];
-  return ok({ messages, more: last !== undefined && last.mark.position < room.head });
+  const rows = store.exec<MessageRow>(`${MESSAGE} WHERE room_id = ? AND position > ? ORDER BY position LIMIT ?`, room.id, q.after?.position ?? 0, q.limit + 1).toArray();
+  const { page, more } = fit(rows, q.limit, (row) => shown(row, uid));
+  return ok({ messages: page, more });
+}
+
+// ── Reading a channel by its threads (THREADED_CHAT_SPEC §3, R-TC-4) ────────────────────────
+//
+// Both answers leave gaps in the positions: only `read` goes through a room one by one.
+
+const rootRow = (store: Store, m: MessageRow, uid: string): ThreadRoot => ({ ...shown(m, uid), summary: summary(store, m.room_id, m) });
+
+export const ROOTS = `${MESSAGE} WHERE room_id = ? AND thread_root = position AND position > ? ORDER BY position LIMIT ?`;
+export const REPLIES = `${MESSAGE} WHERE room_id = ? AND thread_root = ? AND kind = '${KIND.message}' AND position > ? ORDER BY position LIMIT ?`;
+
+/** A channel this member may read by its threads. A document's comments have none. */
+function readableChannel(store: Store, roomId: string, uid: string, on: ReadonlySet<ChannelPart>): RoomRow | Reply {
+  const room = readableRoom(store, roomId, uid);
+  if (!room || room.is_comments) return FORBIDDEN;
+  return on.has(CHANNEL_PART.read) ? room : SWITCHED_OFF;
+}
+
+/**
+ * The next roots in order, removed ones too, each with what its thread holds. A mark that names no
+ * message is `gone`; one that names a message but no root is of another list, and `invalid`.
+ */
+export function readRoots(store: Store, uid: string, q: RootsQuery, on: ReadonlySet<ChannelPart>): Reply {
+  const room = readableChannel(store, q.roomId, uid, on);
+  if ('status' in room) return room;
+  const after = q.after && messageAt(store, room.id, q.after);
+  if (after === null) return gone(store, room.id);
+  if (after && after.thread_root !== after.position) return fail(ERROR.invalid);
+
+  const rows = store.exec<MessageRow>(ROOTS, room.id, after?.position ?? 0, q.limit + 1).toArray();
+  const { page, more } = fit(rows, q.limit, (row): ThreadRoot => rootRow(store, row, uid));
+  return ok({ roots: page, last: page.at(-1)?.mark ?? null, more });
+}
+
+/** One root and its next replies in order, removed ones too. Its marks are checked as those of `readRoots`. */
+export function readThread(store: Store, uid: string, q: ThreadQuery, on: ReadonlySet<ChannelPart>): Reply {
+  const room = readableChannel(store, q.roomId, uid, on);
+  if ('status' in room) return room;
+  const root = messageAt(store, room.id, q.root);
+  const after = q.after ? messageAt(store, room.id, q.after) : root;
+  if (!root || !after) return gone(store, room.id);
+  // The service's own rows may point into a thread; they are in no page of it.
+  if (root.thread_root !== root.position || after.thread_root !== root.position || after.kind !== KIND.message) return fail(ERROR.invalid);
+
+  const shownRoot = rootRow(store, root, uid);
+  const rows = store.exec<MessageRow>(REPLIES, room.id, root.position, after.position, q.limit + 1).toArray();
+  const { page, more } = fit(rows, q.limit, (row) => shown(row, uid), shownRoot);
+  return ok({ root: shownRoot, messages: page, last: page.at(-1)?.mark ?? null, more });
 }

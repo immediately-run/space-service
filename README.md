@@ -29,6 +29,7 @@ src/core/         runtime-neutral: the whole service
   members.ts        roles, Private and Shared, the tombstone
   rights.ts         what a member may do in a room: the one place that decides it
   rooms.ts          the messages of a room, a document's comments or a channel's: positions, retry keys, reading
+  threads.ts        what a channel's root says about its replies
   channels.ts       channels: making and managing one, its readers, one's own no
   session.ts        any socket: hello and its deadline, token expiry, pings, closes, who gets a frame
   feed.ts           a space's feed on top of it: resume / snapshot, deltas, the revocation push
@@ -94,7 +95,9 @@ It is never the identity provider's ID token.
 | `setCommentPolicy` | `{ who: 'members' \| 'writers' \| 'nobody' }` | `{}` | the anchor owner; a co-owner is `forbidden` |
 | `archivedComments` | `{ after?, limit? }` | `{ rooms: [{ id, subject, messages, head }], more }` | the anchor owner; a co-owner is `forbidden` |
 | `roomCreate` | `{ createKey, name }` | `{ roomId }` | any member |
-| `roomSend`, to a channel | `{ roomId, audienceRevision, retryKey, body }` | `{ roomId, mark, removed? }` | whoever may write there |
+| `roomSend`, to a channel | `{ roomId, audienceRevision, retryKey, body, re? }` | `{ roomId, mark, removed? }` | whoever may write there |
+| `readRoots` | `{ roomId, after?, limit? }` | `{ roots, last, more }`, or `{ gone: true, first, last }` | whoever may read the channel |
+| `readThread` | `{ roomId, root, after?, limit? }` | `{ root, messages, last, more }`, or `{ gone: true, first, last }` | whoever may read the channel |
 | `roomManage` | `{ roomId, revision, change }` | `{ revision }` | the channel's creator, the anchor owner |
 | `roomAdminInfo` | `{ roomId }` | `{ revision, name, creator, archived, everyone, grants, restrictions }` | the channel's creator, the anchor owner |
 | `roomSelf` | `{ roomId, change?: { declined, revision } }` | `{ declined, revision }` | any member, about themselves |
@@ -204,6 +207,14 @@ document. Its messages are stored, read and removed as comments are, with the sa
 - **`forbidden` hides the channel.** A caller who cannot write gets it before the audience is
   compared, and with the same bytes for an id that no channel has. A member who declined is still among the
   readers, with nothing that says so.
+- **Threads** (§3, IR-335). A message without a `re` starts a thread. A reply names what it answers in `re`,
+  by its full mark, and the service puts it in that message's thread: `root` on the reply is the first
+  message. A caller that names a `root` is `invalid`. A reply is `gone`, and not stored, when what it
+  answers is not in this channel, was removed or is an announcement, or when the thread's root was removed.
+- **`readRoots` and `readThread` page by thread.** A root carries `summary: { replies, last: { mark, ts }, repliers }`:
+  the replies that are not removed, the last of them, and up to three people, the latest first. Removed roots and replies stay in the
+  pages. The positions have gaps; only `roomRead` replays a room. `after` is a mark of the same list: a mark that no
+  message has is `gone`, and one of another list is `invalid`. Comments have no threads: `forbidden`.
 - **An archived channel** is read and cleaned, never written or opened again. Whoever cannot read it is not told of it.
 - **Limits** are in `ROOM_LIMITS` too. Empty and archived channels count. Each explicit named grant
   counts, even one to the anchor owner. Channel creation has its own rate of 30 requests per minute,
@@ -280,6 +291,7 @@ are signed by a real signer with a key made for the run.
 | S-SS-13 | `S-SS-13.channels.test.ts` | A new channel is its creator's and the anchor owner's; everybody else sees a name and gets the `forbidden` of a channel there is none of. One key makes one channel, also at once and after a rename. A change is for all it names or nobody. A restriction and a person's own no outlive leaving and coming back; a grant does not. Only what gives is limited or switched off. |
 | S-SS-14 | `S-SS-14.channel-sends.test.ts` | A message for the readers there were is not stored for more until it is sent again with the new audience; one stored before gets its receipt. One key is one message across comments and channels. At a limit, or switched off, everything but new messages goes on. The anchor owner finds and removes archived comments. |
 | S-SS-15 | `S-SS-15.channel-boundaries.test.ts` | Permanent purpose marks block channel access after a join. Invalid identities, wire bytes, extra fields and cross-form receipts fail. Creation has its own rate. Readers see both revisions. |
+| S-SS-16 | `S-SS-16.threads.test.ts` | Two threads run through one another, page one by one, and leave the raw log whole. Only a message of the channel that is still there is answered. What roots say is what the log says, after removals, retries, a failure halfway and a restart. In a full channel both reads use their indexes. A page stays within its bytes. |
 
 Unit tests: `protocol.test.ts` and `session.test.ts` (which sockets a frame reaches; both hosts), `client.test.ts` (the client's comment and channel calls and what it passes on from an error), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
 echo), `queue.test.ts` (per-space queues), `hosts.test.ts` (no scenario runs on one host only),
@@ -390,8 +402,12 @@ rediscovered.
   discussions can say what they were about.
 - **`roomCreate` counts toward the rate of sends**, not that of changes: it stores something, and the number of
   channels is limited anyway.
-- **A message with a `re` is refused in a channel** until threads (IR-335) check what it answers. That
-  will be a payload form with the next number.
+- **Channel messages from before threads each start one** (`0007_threads.sql`). They keep payload form 2, which
+  has no place for a `re`. A retry that adds one is a `conflict`.
+- **After `0007`, do not go back to an older version of the service.** A trigger refuses its channel messages, because they
+  are in no thread and no page of threads would show them. But it can still remove a reply, and then the root keeps
+  counting that reply. To take channels back, keep this version and switch them off (`CHANNELS`). Files and
+  comments go on.
 - **`roomSelf` answers for a channel the caller has no grant to.** Refusing would tell somebody who
   declined that their grant has ended.
 - **The staging route needs a DNS record.** `[env.staging]` uses a zone route, as Baton does, so

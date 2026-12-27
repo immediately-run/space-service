@@ -105,15 +105,17 @@ it('S-SS-14: a field the service has no check for is refused, and so is another 
   const { spaceId, id, w, send, texts } = await channel();
   const mark = (await send(w, 'one')).body.mark;
   const ok = { roomId: id, audienceRevision: 1, retryKey: 'k', body: 'x' };
-  for (const more of [{ re: mark }, { re: null }, { ask: { agentId: 'a' } }, { confirmation: 'c' }, { loci: ['a'] }, { subject: DOC }, { sender: 'user:owner' }, { kind: 'removed' }, { audienceRevision: undefined }, { audienceRevision: -1 }, { audienceRevision: '1' }, { retryKey: '' }, { body: '' }, { body: '\ud800' }, { roomId: null }, { roomId: '' }]) {
+  for (const more of [{ re: null }, { re: mark.position }, { re: { ...mark, root: 1 } }, { root: mark }, { ask: { agentId: 'a' } }, { confirmation: 'c' }, { loci: ['a'] }, { subject: DOC }, { sender: 'user:owner' }, { kind: 'removed' }, { audienceRevision: undefined }, { audienceRevision: -1 }, { audienceRevision: '1' }, { retryKey: '' }, { body: '' }, { body: '\ud800' }, { roomId: null }, { roomId: '' }]) {
     expect((await api(spaceId, w, 'roomSend', { ...ok, ...more })).body, JSON.stringify(more)).toEqual({ error: 'invalid' });
   }
+  // Nothing was stored under the key, so the send that says which message it answers goes through.
+  expect((await api(spaceId, w, 'roomSend', { ...ok, re: mark })).body).toMatchObject({ mark: { position: mark.position + 1 } });
   expect((await api(spaceId, w, 'roomSend', { subject: DOC, retryKey: 'k', body: 'x', audienceRevision: 1 })).body).toEqual({ error: 'invalid' });
   // The largest message counts the audience as part of it.
   const room = MAX_MESSAGE_BYTES - JSON.stringify({ audience: 1, body: '' }).length;
   expect((await send(w, 'large', 1, 'x'.repeat(room + 1))).body).toEqual({ error: 'tooLarge', limitBytes: MAX_MESSAGE_BYTES });
   expect((await send(w, 'large', 1, 'x'.repeat(room))).status).toBe(200);
-  expect(await texts()).toHaveLength(2);
+  expect(await texts()).toHaveLength(3);
   // The audience is between the sender and the service: no reader is given it with the message.
   const stored = (await api(spaceId, w, 'roomRead', { roomId: id, limit: 1 })).body.messages[0];
   expect(stored).toEqual({ mark, sender: 'user:w', ts: expect.any(Number), kind: 'message', body: 'one', retryKey: 'one' });

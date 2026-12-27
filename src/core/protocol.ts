@@ -23,7 +23,7 @@ export const MAX_RETRY_KEY_LENGTH = 256;
 /** How many places one message may name, and how long each may be (R-MB-22). */
 export const MAX_LOCI = 50;
 export const MAX_LOCUS_LENGTH = 512;
-/** One `roomRead` answers at most this many messages, and about this many bytes of content. */
+/** One `roomRead`, `readRoots` or `readThread` answers at most this many messages and bytes. */
 export const ROOM_READ_LIMIT = 100;
 export const ROOM_READ_BYTES = 1024 * 1024;
 /**
@@ -165,6 +165,8 @@ export const VERB = {
   roomSend: 'roomSend',
   roomRead: 'roomRead',
   roomRemove: 'roomRemove',
+  readRoots: 'readRoots',
+  readThread: 'readThread',
   commentPolicy: 'commentPolicy',
   setCommentPolicy: 'setCommentPolicy',
   archivedComments: 'archivedComments',
@@ -367,9 +369,16 @@ export const PAYLOAD_FORMS: Record<number, PayloadForm> = {
       return { audience, body, loci: [], re: null };
     },
   },
+  3: {
+    write: ({ audience, body, re }) => JSON.stringify({ audience, body, ...(re ? { re: { id: re.id, position: re.position } } : {}) }),
+    read(payload) {
+      const { audience, body, re = null } = JSON.parse(payload) as { audience: number; body: string; re?: Mark };
+      return { audience, body, loci: [], re };
+    },
+  },
 };
 export const PAYLOAD_FORM = 1;
-export const CHANNEL_FORM = 2;
+export const CHANNEL_FORM = 3;
 
 /** A message as `roomRead` answers it. */
 export interface RoomMessage {
@@ -381,10 +390,21 @@ export interface RoomMessage {
   body: string;
   loci?: string[];
   re?: Mark;
+  /** On a reply in a channel: the first message of its thread. It stays when the reply is removed. */
+  root?: Mark;
   removed?: true;
   /** Only on the caller's own messages. */
   retryKey?: string;
 }
+
+/** What a thread holds beside its root, without what was removed (THREADED_CHAT_SPEC §3). */
+export interface ThreadSummary {
+  replies: number;
+  last: { mark: Mark; ts: number } | null;
+  /** Up to three people, whoever replied last first. */
+  repliers: string[];
+}
+export type ThreadRoot = RoomMessage & { summary: ThreadSummary };
 
 /**
  * A document's path: `/`, or `/a/b` with no empty, `.` or `..` part. There is one spelling for each
@@ -419,24 +439,26 @@ const onlyFields = (x: Record<string, unknown>, ...fields: string[]): boolean =>
 
 /**
  * A `roomSend` body: `{ subject, retryKey, body, loci?, re? }` for a comment, or `{ roomId,
- * audienceRevision, retryKey, body }` for a channel, and no other field. A field this version does
- * not know would be lost behind a receipt that says the message is stored, so a newer caller is
- * refused instead. `kind` is the service's to say.
+ * audienceRevision, retryKey, body, re? }` for a channel, and no other field. A field this version
+ * does not know would be lost behind a receipt that says the message is stored, so a newer caller is
+ * refused instead. `kind` and a reply's root are the service's to say.
  */
 export function parseRoomSend(body: unknown): RoomSend | typeof ERROR.tooLarge | null {
   if (!isObject(body) || !isToken(body.retryKey, MAX_RETRY_KEY_LENGTH)) return null;
   if (typeof body.body !== 'string' || body.body === '' || !wellFormed(body.body)) return null;
+  const re = body.re === undefined || body.re === null ? null : parseMark(body.re);
+  if (body.re !== undefined && body.re !== null && !re) return null;
   if (body.roomId !== undefined) {
-    if (!onlyFields(body, 'roomId', 'audienceRevision', 'retryKey', 'body') || !isRoomId(body.roomId) || !isSeq(body.audienceRevision)) return null;
-    const content: Content = { body: body.body, loci: [], re: null, audience: body.audienceRevision };
+    if (!onlyFields(body, 'roomId', 'audienceRevision', 'retryKey', 'body', 're') || !isRoomId(body.roomId) || !isSeq(body.audienceRevision)) return null;
+    // A lost parent must not store a new root under the reply's retry key. A comment's null is none.
+    if (body.re === null) return null;
+    const content: Content = { body: body.body, loci: [], re, audience: body.audienceRevision };
     if (byteLength(PAYLOAD_FORMS[CHANNEL_FORM].write(content)) > MAX_MESSAGE_BYTES) return ERROR.tooLarge;
     return { roomId: body.roomId, retryKey: body.retryKey, content };
   }
   if (!isDocumentPath(body.subject) || !onlyFields(body, 'subject', 'retryKey', 'body', 'loci', 're')) return null;
   const loci = body.loci ?? [];
   if (!Array.isArray(loci) || loci.length > MAX_LOCI || !loci.every((l): l is string => isToken(l, MAX_LOCUS_LENGTH))) return null;
-  const re = body.re === undefined || body.re === null ? null : parseMark(body.re);
-  if (body.re !== undefined && body.re !== null && !re) return null;
   const content: Content = { body: body.body, loci, re };
   if (byteLength(PAYLOAD_FORMS[PAYLOAD_FORM].write(content)) > MAX_MESSAGE_BYTES) return ERROR.tooLarge;
   return { subject: body.subject, retryKey: body.retryKey, content };
@@ -482,6 +504,24 @@ export function parseRoomRead(body: unknown): RoomReadQuery | null {
     q[key] = mark;
   }
   return q;
+}
+
+/** The next roots of a channel, after one of them. */
+export type RootsQuery = Pick<RoomReadQuery, 'roomId' | 'after' | 'limit'>;
+
+export function parseReadRoots(body: unknown): RootsQuery | null {
+  return isObject(body) && onlyFields(body, 'roomId', 'after', 'limit') && body.limit !== null ? parseRoomRead(body) : null;
+}
+
+/** The next replies to one root, after a message of that thread. */
+export type ThreadQuery = RootsQuery & { root: Mark };
+
+export function parseReadThread(body: unknown): ThreadQuery | null {
+  if (!isObject(body)) return null;
+  const { root: raw, ...rest } = body;
+  const root = parseMark(raw);
+  const q = parseReadRoots(rest);
+  return root && q && { ...q, root };
 }
 
 // ── Channels: named rooms about no document (THREADED_CHAT_SPEC §2) ─────────────────────────
