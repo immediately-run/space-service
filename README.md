@@ -131,7 +131,7 @@ Errors are `{ error }` with a status:
 | `invalid` | 400 | a granted caller sent a malformed request |
 | `notFound` | 404 | a granted caller read a path that holds no file, or commented first on a document that is not there |
 | `notShared` | 409 | the space is Private, and the verb needs a Shared one: `setRole`, a comment, or a channel |
-| `gone` | 410 | a `re`, a `target`, or the mark to remove, names no message any more; `first` and `last` are the marks there are |
+| `gone` | 410 | a `re`, a `target`, or the mark to remove, names no message any more; `first` and `last` are the marks there are. In a channel also a `re` that is there and can't be answered: a message of the service, or one whose thread's root was removed |
 | `tooLarge` | 413 | one message's content is over `MAX_MESSAGE_BYTES`; `limitBytes` says how much fits |
 | `commentsOff` | 403 | the owner does not let this member comment; `who` is the setting |
 | `quotaExceeded` | 429 | a new message, channel or change is over the limit named by `limit`; `retryAfter` (seconds) when waiting helps |
@@ -310,7 +310,7 @@ are signed by a real signer with a key made for the run.
 | S-SS-13 | `S-SS-13.channels.test.ts` | A new channel is its creator's and the anchor owner's; everybody else sees a name and gets the `forbidden` of a channel there is none of. One key makes one channel, also at once and after a rename. A change is for all it names or nobody. A restriction and a person's own no outlive leaving and coming back; a grant does not. Only what gives is limited or switched off. |
 | S-SS-14 | `S-SS-14.channel-sends.test.ts` | A message for the readers there were is not stored for more until it is sent again with the new audience; one stored before gets its receipt. One key is one message across comments and channels. At a limit, or switched off, everything but new messages goes on. The anchor owner finds and removes archived comments. |
 | S-SS-15 | `S-SS-15.channel-boundaries.test.ts` | Permanent purpose marks block channel access after a join. Invalid identities, wire bytes, extra fields and cross-form receipts fail. Creation has its own rate. Readers see both revisions. |
-| S-SS-16 | `S-SS-16.threads.test.ts` | Two threads run through one another, page one by one, and leave the raw log whole. Only a message of the channel that is still there is answered. What roots say is what the log says, after removals, retries, a failure halfway and a restart. In a full channel both reads use their indexes. A page stays within its bytes. |
+| S-SS-16 | `S-SS-16.threads.test.ts` | Two threads run through one another, page one by one, and leave the raw log whole. Only a message of the channel that is still there is answered. What roots say is what the log says, after removals, retries, a failure halfway and a restart. After an older version removed a reply, the others can still be removed. In a full channel both reads use their indexes. A page stays within its bytes. |
 | S-SS-18 | `S-SS-18.events.test.ts` | Of two edits of one revision one is stored. Only the sender edits, with the key of that very message. A reaction is as its last event says. A retry with any other field is a `conflict`. An event adds no reply and counts toward every limit. Removing a message during an edit, in a full or an archived channel, leaves no text in any table, gives back what was counted, and is announced once. What the pages show is what the log says, after races, a failure halfway and a restart. |
 
 Unit tests: `protocol.test.ts` and `session.test.ts` (which sockets a frame reaches; both hosts), `client.test.ts` (the client's comment and channel calls and what it passes on from an error), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
@@ -426,7 +426,7 @@ rediscovered.
   has no place for a `re`. A retry that adds one is a `conflict`.
 - **After `0007`, do not go back to an older version of the service.** A trigger refuses its channel messages, because they
   are in no thread and no page of threads would show them. But it can still remove a reply, and then the root keeps
-  counting that reply. To take channels back, keep this version and switch them off (`CHANNELS`). Files and
+  counting that reply. The replies that are left can still be removed. To take channels back, keep this version and switch them off (`CHANNELS`). Files and
   comments go on. The same holds for `0008_events.sql`: an older version cannot read an edit or a reaction. If it removes a message,
   a trigger erases that message's events too, but nobody is given back what those counted.
 - **`roomSelf` answers for a channel the caller has no grant to.** Refusing would tell somebody who
