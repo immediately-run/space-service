@@ -60,7 +60,8 @@ const textModules: Plugin = {
 const host = (name: string) => ({ '#host': resolve(import.meta.dirname, `test/hosts/${name}.ts`) });
 
 const keys = await testKeys();
-const bindings = { TOKEN_AUDIENCE: 'space-service-test', TOKEN_PUBLIC_KEY_PEM: keys.TOKEN_PUBLIC_KEY_PEM, TEST_SIGNING_JWK: keys.TEST_SIGNING_JWK };
+// Channels are on here and off in every deployment; a scenario switches them off again.
+const bindings = { TOKEN_AUDIENCE: 'space-service-test', CHANNELS: 'read,send', TOKEN_PUBLIC_KEY_PEM: keys.TOKEN_PUBLIC_KEY_PEM, TEST_SIGNING_JWK: keys.TEST_SIGNING_JWK };
 
 export default defineConfig({
   test: {

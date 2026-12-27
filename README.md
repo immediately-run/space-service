@@ -27,7 +27,9 @@ src/core/         runtime-neutral: the whole service
   auth.ts           the token verifier (ES256, audience-bound, exp required)
   files.ts          file records, the rev CAS, the atomic commit, the change log
   members.ts        roles, Private and Shared, the tombstone
-  rooms.ts          comments on a document: positions, retry keys, reading
+  rights.ts         what a member may do in a room: the one place that decides it
+  rooms.ts          the messages of a room, a document's comments or a channel's: positions, retry keys, reading
+  channels.ts       channels: making and managing one, its readers, one's own no
   session.ts        any socket: hello and its deadline, token expiry, pings, closes, who gets a frame
   feed.ts           a space's feed on top of it: resume / snapshot, deltas, the revocation push
   space.ts          SpaceCore: one space; what both hosts instantiate
@@ -61,7 +63,8 @@ npm start -- --data-dir ./data --public-key-file ./platform.pub.pem --audience m
 
 It listens on `127.0.0.1:8787` (`--host`, `--port`) and trusts exactly one key: the SPKI PEM in
 `--public-key-file`. Each space is one file, `<data-dir>/<spaceId>.sqlite`, held exclusively by
-the process.
+the process. Channels are off unless `--channels read,send` names the parts to switch on; on
+Cloudflare the variable `CHANNELS` does the same.
 
 ## The wire contract
 
@@ -89,6 +92,14 @@ It is never the identity provider's ID token.
 | `roomRemove` | `{ roomId, mark, retryKey? }` | `{}` | the sender; without `retryKey`, the anchor owner too |
 | `commentPolicy` | — | `{ who, mayComment, mayManage }` | any member |
 | `setCommentPolicy` | `{ who: 'members' \| 'writers' \| 'nobody' }` | `{}` | the anchor owner; a co-owner is `forbidden` |
+| `archivedComments` | `{ after?, limit? }` | `{ rooms: [{ id, subject, messages, head }], more }` | the anchor owner; a co-owner is `forbidden` |
+| `roomCreate` | `{ createKey, name }` | `{ roomId }` | any member |
+| `roomSend`, to a channel | `{ roomId, audienceRevision, retryKey, body }` | `{ roomId, mark, removed? }` | whoever may write there |
+| `roomManage` | `{ roomId, revision, change }` | `{ revision }` | the channel's creator, the anchor owner |
+| `roomAdminInfo` | `{ roomId }` | `{ revision, name, creator, archived, everyone, grants, restrictions }` | the channel's creator, the anchor owner |
+| `roomSelf` | `{ roomId, change?: { declined, revision } }` | `{ declined, revision }` | any member, about themselves |
+| `roomList` | `{ after?, limit? }` | `{ channels, more }` | any member |
+| `roomReaders` | `{ roomId }` | `{ audienceRevision, anchor, everyone, readers }` | whoever may read there |
 
 - `data` is the file record, any JSON value, opaque to the service; at most `MAX_FILE_SIZE`
   (1,000,000) bytes as JSON.
@@ -110,15 +121,17 @@ Errors are `{ error }` with a status:
 | `error` | Status | Meaning |
 |---|---|---|
 | `forbidden` | 403 | anything ungranted — bad token, no membership, deleted space, absent space — always the identical body |
-| `conflict` | 409 | a `basedOn` was stale and `paths` names them, or a `retryKey` was used for other content; nothing was written |
+| `conflict` | 409 | a `basedOn` was stale and `paths` names them; a `retryKey` or `createKey` was used for something else; or a `revision` was stale. Nothing was written |
 | `boundExceeded` | 413 | a commit over `COMMIT_BOUND` or `MOVES_BOUND`; nothing was written |
 | `invalid` | 400 | a granted caller sent a malformed request |
 | `notFound` | 404 | a granted caller read a path that holds no file, or commented first on a document that is not there |
-| `notShared` | 409 | the space is Private, and the verb needs a Shared one: `setRole`, or a comment |
+| `notShared` | 409 | the space is Private, and the verb needs a Shared one: `setRole`, a comment, or a channel |
 | `gone` | 410 | a `re`, or the mark to remove, names no message any more; `first` and `last` are the marks there are |
 | `tooLarge` | 413 | one message's content is over `MAX_MESSAGE_BYTES`; `limitBytes` says how much fits |
 | `commentsOff` | 403 | the owner does not let this member comment; `who` is the setting |
-| `quotaExceeded` | 429 | a new comment is over the limit named by `limit`; `retryAfter` (seconds) when waiting helps |
+| `quotaExceeded` | 429 | a new message, channel or change is over the limit named by `limit`; `retryAfter` (seconds) when waiting helps |
+| `audienceChanged` | 409 | somebody can read the channel whom the sender was not shown; nothing was stored |
+| `unavailable` | 503 | this part of channels is switched off; `retryAfter` (seconds) |
 
 Authority is decided before the body is looked at, so a caller without the grant gets `forbidden`
 whether or not the request was well-formed.
@@ -161,6 +174,41 @@ first comment creates. Every member reads it and writes to it, readers included.
   transaction that stores or removes. Removed messages stop counting, except toward `senderTotal`;
   the service's own messages never count. The rate alone is checked before the retry key.
 
+### Channels
+
+`THREADED_CHAT_SPEC` §2 is the design (IR-334). A channel is a room with a name that is about no
+document. Its messages are stored, read and removed as comments are, with the same verbs.
+
+- **What a member may do** is their strongest grant (their own, or the one to everyone), lowered by a
+  restriction on them, and nothing while they decline the channel. The anchor owner reads every
+  channel, and nobody restricts them; to write they need a grant. A co-owner gets nothing for being
+  one, and the right to write files gives nothing here. `rights.ts` decides this for every verb.
+- **A new channel is its creator's alone**, plus the anchor owner. The creator manages it while they are a
+  member, whether or not they can read it. Every member can see its id and name.
+- **`change`** is one of `{ op: 'rename', name }`, `{ op: 'grant', to, right: 'r' | 'rw' }`,
+  `{ op: 'withdraw', from }`, `{ op: 'restrict', uids, ceiling: 'r' | 'none' }`, `{ op: 'unrestrict', uids }`
+  and `{ op: 'archive' }`. `to` and `from` are `'everyone'` (whoever joins later included) or up to
+  `CHANGE_BOUND` (100) uids. It holds for everybody it names or for nobody. `revision` is that of the
+  settings it was decided on. A change to what is so already is answered with the revision there is.
+- **What the anchor owner restricted, only they change**, also when it is the channel's creator.
+- **Leaving the space ends a person's own grants.** A restriction and a declined channel stay as they are.
+- **`audienceRevision` moves only when somebody gains the right to read**: a grant, a lifted
+  restriction, or somebody joining a space whose everyone may read. The host shows the readers
+  (`roomReaders`) before a message is written, and sends their revision along; a message for an older
+  one is `audienceChanged`. A retry of a stored message gets its receipt all the same. Declining
+  moves nothing, so nobody can hold up other people's messages with it.
+- **`forbidden` hides the channel.** A caller who cannot write gets it before the audience is
+  compared, and with the same bytes for an id that no channel has. A member who declined is still among the
+  readers, with nothing that says so.
+- **An archived channel** is read and cleaned, never written or opened again. Whoever cannot read it is not told of it.
+- **Limits** are in `ROOM_LIMITS` too. Empty and archived channels count. A person makes ten changes a minute, in
+  all channels and with `roomSelf` together. One that only takes a right away, archives or declines is never refused for this, and does not count.
+- **`read` and `send` are switched on apart from each other.** `send` covers whatever adds something: a
+  message, a channel, a change that gives. With both off, receipts of stored messages, removals, `roomAdminInfo`,
+  `roomSelf` and taking rights away still work. Comments have no switch.
+- **`archivedComments` is no part of this**: it lists the comments that a move put away, so that the
+  anchor owner can find and remove them. Show it to a person, never to an app.
+
 ### The feed — `GET /v1/spaces/{spaceId}/feed`, a WebSocket per mounted space
 
 ```
@@ -198,7 +246,8 @@ first comment creates. Every member reads it and writes to it, readers included.
   space's own tables in the turn that acts on it.
 - **The schema is the second gate.** Triggers make the states the core must never produce
   unwritable: a Shared space never becomes Private, nobody but the anchor owner is a member of a
-  Private one, the anchor owner stays an owner, `rev` and `seq` never decrease.
+  Private one, the anchor owner stays an owner, `rev` and `seq` never decrease, a member who leaves
+  keeps no grant to a room.
 - **Hibernation.** On Cloudflare, sockets are accepted through the hibernation API; the uid, role
   and token expiry are serialised onto each socket, and one alarm is kept at the earliest expiry.
 
@@ -222,8 +271,10 @@ are signed by a real signer with a key made for the run.
 | S-SS-10 | `S-SS-10.moderation.test.ts` | A removal leaves no text in any table and reaches readers who are past it. Only the sender with the right key, or the anchor owner, removes. One member at a limit stops nobody else; a full space still allows everything but new comments. Only the anchor owner sets who may comment. |
 | S-SS-11 | `S-SS-11.moves.test.ts` | Comments survive a save that deletes and creates. They follow a declared move of a document or a folder, in one commit or several; one that stops halfway loses none and can be finished. Arriving where there are comments archives those. A stale commit moves nothing. |
 | S-SS-12 | `S-SS-12.bots.test.ts` | A bot can do nothing as itself. A run token is refused like a stranger. A token that also names an agent or a run is its `sub`, so two instances for one person are one sender. A removed member stays refused after a restart; its unspent token works again if it is let back in. |
+| S-SS-13 | `S-SS-13.channels.test.ts` | A new channel is its creator's and the anchor owner's; everybody else sees a name and gets the `forbidden` of a channel there is none of. One key makes one channel, also at once and after a rename. A change is for all it names or nobody. A restriction and a person's own no outlive leaving and coming back; a grant does not. Only what gives is limited or switched off. |
+| S-SS-14 | `S-SS-14.channel-sends.test.ts` | A message for the readers there were is not stored for more until it is sent again with the new audience; one stored before gets its receipt. One key is one message across comments and channels. At a limit, or switched off, everything but new messages goes on. The anchor owner finds and removes archived comments. |
 
-Unit tests: `protocol.test.ts` and `session.test.ts` (which sockets a frame reaches; both hosts), `client.test.ts` (the client's comment calls and what it passes on from an error), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
+Unit tests: `protocol.test.ts` and `session.test.ts` (which sockets a frame reaches; both hosts), `client.test.ts` (the client's comment and channel calls and what it passes on from an error), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
 echo), `queue.test.ts` (per-space queues), `hosts.test.ts` (no scenario runs on one host only),
 and the drill's: `report.test.ts` (the scenario run against the local host with 200 writes, then
 summarized), `mint.test.ts`, `stagingUrl.test.ts`, `costProbe.test.ts`; and `localHost.test.ts` (an absent space is indistinguishable on the feed,
@@ -330,6 +381,12 @@ rediscovered.
   commented on, so the adapter (IR-75) must write `/a/b`.
 - **An archived room keeps its last path**, out of reach by it, so that whoever lists archived
   discussions can say what they were about.
+- **`roomCreate` counts toward the rate of sends**, not that of changes: it stores something, and the number of
+  channels is limited anyway.
+- **A message with a `re` is refused in a channel** until threads (IR-335) check what it answers. That
+  will be a payload form with the next number.
+- **`roomSelf` answers for a channel the caller has no grant to.** Refusing would tell somebody who
+  declined that their grant has ended.
 - **The staging route needs a DNS record.** `[env.staging]` uses a zone route, as Baton does, so
   the hostname must resolve through Cloudflare before the first drill.
 - **The cost probe's query is unverified against the live API.** Its dataset and field names

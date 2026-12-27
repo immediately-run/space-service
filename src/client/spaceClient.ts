@@ -1,7 +1,7 @@
 // spaceClient.ts — the verbs of the wire contract (STORE_PORTABILITY_SPEC §5.5.3) over HTTP, for
 // one space and one token holder. Runtime-neutral: it uses `fetch`.
 import { feedPath, verbPath } from '../core/http';
-import { ERROR, OP, VERB, type ErrorCode, type Mark, type Move, type Role, type RoomLimits, type RoomMessage, type SpaceKind, type Verb, type Who } from '../core/protocol';
+import { ERROR, OP, VERB, type ArchivedComments, type Ceiling, type ChannelChange, type ChannelRow, type ErrorCode, type Mark, type Move, type Right, type Role, type RoomLimits, type RoomMessage, type SpaceKind, type Verb, type Who } from '../core/protocol';
 
 /** What an error may carry besides its code; each code's own fields are in protocol.ts. */
 export interface ErrorDetail {
@@ -38,6 +38,30 @@ export interface Receipt {
   removed?: true;
 }
 export type RoomPage = { gone?: undefined; messages: RoomMessage[]; more: boolean } | { gone: true; first?: Mark; last?: Mark };
+
+/** Who can read a channel, to show before a message is written, and the revision to send with it. */
+export interface ChannelReaders {
+  audienceRevision: number;
+  /** The space's anchor owner, who reads every channel. */
+  anchor: string;
+  /** Everyone in the space may read it, whoever joins later included. */
+  everyone: boolean;
+  readers: string[];
+}
+/** A channel's settings, for whoever manages it. */
+export interface ChannelSettings {
+  revision: number;
+  name: string;
+  creator: string;
+  archived: boolean;
+  everyone: Right | null;
+  grants: { uid: string; right: Right }[];
+  restrictions: { uid: string; ceiling: Ceiling; byAnchor: boolean }[];
+}
+export interface OwnDecline {
+  declined: boolean;
+  revision: number;
+}
 
 export interface SpaceClientOptions {
   /** `http(s)://host[:port]` of the service. */
@@ -94,4 +118,18 @@ export class SpaceClient {
   roomRemove = (roomId: string, mark: Mark, retryKey?: string) => this.call(VERB.roomRemove, { roomId, mark, retryKey });
   commentPolicy = () => this.call<{ who: Who; mayComment: boolean; mayManage: boolean }>(VERB.commentPolicy);
   setCommentPolicy = (who: Who) => this.call(VERB.setCommentPolicy, { who });
+  /** The anchor owner's: comments that a move put away. Show them to a person, never to an app. */
+  archivedComments = (o: { after?: string; limit?: number } = {}) => this.call<{ rooms: ArchivedComments[]; more: boolean }>(VERB.archivedComments, o);
+
+  /** Ask again with the same `createKey` until an answer comes: one channel is made. */
+  roomCreate = (createKey: string, name: string) => this.call<{ roomId: string }>(VERB.roomCreate, { createKey, name });
+  /** `audienceRevision` is that of the readers the sender was shown. Send again with exactly the same. */
+  channelSend = (m: { roomId: string; audienceRevision: number; retryKey: string; body: string }) => this.call<Receipt>(VERB.roomSend, m);
+  /** `revision` is that of the settings the change was decided on; `conflict` asks to read them again. */
+  roomManage = (roomId: string, revision: number, change: ChannelChange) => this.call<{ revision: number }>(VERB.roomManage, { roomId, revision, change });
+  roomSelf = (roomId: string, change?: OwnDecline) => this.call<OwnDecline>(VERB.roomSelf, { roomId, change });
+  /** For the host's own list: it names channels the caller cannot read. */
+  roomList = (o: { after?: string; limit?: number } = {}) => this.call<{ channels: ChannelRow[]; more: boolean }>(VERB.roomList, o);
+  roomReaders = (roomId: string) => this.call<ChannelReaders>(VERB.roomReaders, { roomId });
+  roomAdminInfo = (roomId: string) => this.call<ChannelSettings>(VERB.roomAdminInfo, { roomId });
 }

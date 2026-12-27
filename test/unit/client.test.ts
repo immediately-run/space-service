@@ -1,17 +1,23 @@
-// client.test.ts (Node only) — the client's comment calls against the real service: what they send
-// is accepted, and what an error carries reaches the caller.
+// client.test.ts (Node only) — the client's comment and channel calls against the real service: what
+// they send is accepted, and what an error carries reaches the caller.
 import { expect, inject, it } from 'vitest';
 import { SpaceClient } from '../../src/client/spaceClient';
 import { MAX_MESSAGE_BYTES } from '../../src/core/protocol';
 import { LocalHost } from '../../src/local/host';
 import { mint } from '../lib/harness';
 
-it('sends, reads, removes, moves and limits comments, and passes on an error’s details', async () => {
-  const host = new LocalHost({ dataDir: ':memory:', config: inject('localConfig') });
+/** A host of its own, and a client of it for each person. */
+function service(more: object = {}) {
+  const host = new LocalHost({ dataDir: ':memory:', config: { ...inject('localConfig'), ...more } });
   const as = async (uid: string) => {
     const token = await mint(uid);
     return new SpaceClient({ origin: 'http://x', spaceId: 's', token: () => token, fetch: (url, init) => host.handle(new Request(url, init)) });
   };
+  return { host, as };
+}
+
+it('sends, reads, removes, moves and limits comments, and passes on an error’s details', async () => {
+  const { host, as } = service();
   const [owner, reader] = [await as('user:owner'), await as('user:r')];
   try {
     await owner.create('personal');
@@ -43,6 +49,44 @@ it('sends, reads, removes, moves and limits comments, and passes on an error’s
     for (let i = 0; i < 27; i++) await reader.roomSend({ subject: '/new', retryKey: 'k', body: 'hi' });
     expect(await reader.roomSend({ subject: '/new', retryKey: 'k', body: 'hi' })).toMatchObject({ ok: true, removed: true });
     expect(await reader.roomSend({ subject: '/new', retryKey: 'k', body: 'hi' })).toEqual({ ok: false, error: 'quotaExceeded', limit: 'senderRate', retryAfter: expect.any(Number) });
+  } finally {
+    host.stop();
+  }
+});
+
+it('makes, manages, lists, declines and writes to a channel', async () => {
+  const { host, as } = service();
+  const [owner, reader] = [await as('user:owner'), await as('user:r')];
+  try {
+    await owner.create('shared');
+    await owner.setRole('user:r', 'reader');
+    const made = await reader.roomCreate('key', 'plans');
+    if (!made.ok) throw new Error(made.error);
+    const { roomId } = made;
+    expect(await owner.roomManage(roomId, 1, { op: 'grant', to: 'everyone', right: 'rw' })).toEqual({ ok: true, revision: 2 });
+    expect(await owner.roomReaders(roomId)).toEqual({ ok: true, audienceRevision: 2, anchor: 'user:owner', everyone: true, readers: ['user:r'] });
+    expect(await owner.channelSend({ roomId, audienceRevision: 1, retryKey: 'k', body: 'hi' })).toEqual({ ok: false, error: 'audienceChanged' });
+    const sent = await owner.channelSend({ roomId, audienceRevision: 2, retryKey: 'k', body: 'hi' });
+    if (!sent.ok) throw new Error(sent.error);
+    expect(await reader.roomAdminInfo(roomId)).toEqual({ ok: true, revision: 2, name: 'plans', creator: 'user:r', archived: false, everyone: 'rw', grants: [{ uid: 'user:r', right: 'rw' }], restrictions: [] });
+    expect(await reader.roomSelf(roomId)).toEqual({ ok: true, declined: false, revision: 0 });
+    expect(await owner.roomList({ limit: 1 })).toEqual({ ok: true, more: false, channels: [{ id: roomId, name: 'plans', right: 'rw', mayManage: true, audienceRevision: 2, head: sent.mark }] });
+    expect(await reader.roomSelf(roomId, { declined: true, revision: 0 })).toEqual({ ok: true, declined: true, revision: 1 });
+    expect(await reader.roomList()).toEqual({ ok: true, more: false, channels: [{ id: roomId, name: 'plans' }] });
+    expect(await owner.archivedComments()).toEqual({ ok: true, rooms: [], more: false });
+  } finally {
+    host.stop();
+  }
+});
+
+it('has no channels on a service that was not told to have them', async () => {
+  const { host, as } = service({ CHANNELS: undefined });
+  const owner = await as('user:owner');
+  try {
+    await owner.create('shared');
+    const off = { ok: false, error: 'unavailable', retryAfter: expect.any(Number) };
+    expect(await owner.roomList()).toEqual(off);
+    expect(await owner.roomCreate('key', 'plans')).toEqual(off);
   } finally {
     host.stop();
   }

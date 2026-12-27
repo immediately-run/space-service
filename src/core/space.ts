@@ -6,11 +6,13 @@
 // at which another request can run. `message` awaits exactly once — the token's signature check
 // — and decides nothing before it; everything after it is one turn too.
 import { live, type Claims } from './auth';
+import * as channels from './channels';
 import { migrate } from './db';
 import * as feed from './feed';
 import * as files from './files';
 import * as members from './members';
 import type { Clock, Ports, Socket } from './ports';
+import { isAnchor } from './rights';
 import * as rooms from './rooms';
 import {
   ERROR,
@@ -21,19 +23,26 @@ import {
   ROOM_LIMITS,
   VERB,
   canWrite,
+  channelParts,
   fail,
   ok,
   parseCommit,
   parseCreate,
   parseRead,
+  parseRoomCreate,
+  parseRoomId,
   parseRoomInfo,
+  parseRoomManage,
+  parseRoomPage,
   parseRoomRead,
   parseRoomRemove,
+  parseRoomSelf,
   parseRoomSend,
   parseSetCommentPolicy,
   parseSetRole,
   parseSingle,
   parseUnshare,
+  type ChannelPart,
   type Changeset,
   type Move,
   type Reply,
@@ -45,12 +54,15 @@ import * as session from './session';
 export class SpaceCore {
   /** The core's clock. A test replaces it; nothing else in the core reads time. */
   clock: Clock;
-  /** What comments may take up. A test lowers it; nothing else sets it. */
+  /** What messages and channels may take up. A test lowers it; nothing else sets it. */
   limits: RoomLimits = ROOM_LIMITS;
+  /** The parts of channels that are switched on, from the configuration. Only a test sets it. */
+  channels: ReadonlySet<ChannelPart>;
   private readonly ports: Ports;
 
   constructor(ports: Omit<Ports, 'clock'> & { clock: Clock }) {
     this.clock = ports.clock;
+    this.channels = channelParts(ports.config.CHANNELS);
     const core = this;
     this.ports = { ...ports, clock: { now: () => core.clock.now() } };
     migrate(ports.store);
@@ -114,7 +126,7 @@ export class SpaceCore {
       }
       case VERB.convertSpaceToShared: {
         // The anchor owner only; a co-owner is refused like anyone else.
-        if (members.spaceRow(store)!.owner !== claims.uid) return FORBIDDEN;
+        if (!isAnchor(store, claims.uid)) return FORBIDDEN;
         // Whoever is connected took the space for Private. Only the owner can be, and their
         // clients connect again and read the kind anew.
         if (members.convertToShared(store)) feed.authorityChanged(this.ports, claims.uid, role);
@@ -135,11 +147,11 @@ export class SpaceCore {
       case VERB.roomSend: {
         const q = parseRoomSend(body);
         if (q === ERROR.tooLarge) return fail(ERROR.tooLarge, { limitBytes: MAX_MESSAGE_BYTES });
-        return q ? rooms.send(store, claims.uid, role, q, this.limits, this.clock.now()) : fail(ERROR.invalid);
+        return q ? rooms.send(store, claims.uid, role, q, this.limits, this.channels, this.clock.now()) : fail(ERROR.invalid);
       }
       case VERB.roomRead: {
         const q = parseRoomRead(body);
-        return q ? rooms.read(store, claims.uid, q) : fail(ERROR.invalid);
+        return q ? rooms.read(store, claims.uid, q, this.channels) : fail(ERROR.invalid);
       }
       case VERB.roomRemove: {
         const q = parseRoomRemove(body);
@@ -149,11 +161,40 @@ export class SpaceCore {
         return rooms.policy(store, claims.uid, role);
       case VERB.setCommentPolicy: {
         // The anchor owner only; a co-owner is refused like anyone else.
-        if (members.spaceRow(store)!.owner !== claims.uid) return FORBIDDEN;
+        if (!isAnchor(store, claims.uid)) return FORBIDDEN;
         const q = parseSetCommentPolicy(body);
         if (!q) return fail(ERROR.invalid);
         rooms.setPolicy(store, q.who);
         return ok();
+      }
+      case VERB.archivedComments: {
+        if (!isAnchor(store, claims.uid)) return FORBIDDEN;
+        const q = parseRoomPage(body);
+        return q ? rooms.archivedComments(store, q) : fail(ERROR.invalid);
+      }
+      case VERB.roomCreate: {
+        const q = parseRoomCreate(body);
+        return q ? channels.create(store, claims.uid, q, this.limits, this.channels, this.clock.now()) : fail(ERROR.invalid);
+      }
+      case VERB.roomManage: {
+        const q = parseRoomManage(body);
+        return q ? channels.manage(store, claims.uid, q, this.limits, this.channels, this.clock.now()) : fail(ERROR.invalid);
+      }
+      case VERB.roomSelf: {
+        const q = parseRoomSelf(body);
+        return q ? channels.self(store, claims.uid, q, this.limits, this.clock.now()) : fail(ERROR.invalid);
+      }
+      case VERB.roomList: {
+        const q = parseRoomPage(body);
+        return q ? channels.list(store, claims.uid, q, this.channels) : fail(ERROR.invalid);
+      }
+      case VERB.roomReaders: {
+        const q = parseRoomId(body);
+        return q ? channels.readers(store, claims.uid, q.roomId, this.channels) : fail(ERROR.invalid);
+      }
+      case VERB.roomAdminInfo: {
+        const q = parseRoomId(body);
+        return q ? channels.adminInfo(store, claims.uid, q.roomId) : fail(ERROR.invalid);
       }
     }
   }
