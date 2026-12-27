@@ -404,8 +404,10 @@ rediscovered.
   channels is limited anyway.
 - **Channel messages from before threads each start one** (`0007_threads.sql`). They keep payload form 2, which
   has no place for a `re`. A retry that adds one is a `conflict`.
-- **An older version of the service cannot write to channels after `0007`.** A trigger refuses a message that is in no thread,
-  because no page of threads would ever show it. Comments and files go on.
+- **After `0007`, do not go back to an older version of the service.** A trigger refuses its channel messages, because they
+  are in no thread and no page of threads would show them. But it can still remove a reply, and then the root keeps
+  counting that reply. To take channels back, keep this version and switch them off (`CHANNELS`). Files and
+  comments go on.
 - **`roomSelf` answers for a channel the caller has no grant to.** Refusing would tell somebody who
   declined that their grant has ended.
 - **The staging route needs a DNS record.** `[env.staging]` uses a zone route, as Baton does, so

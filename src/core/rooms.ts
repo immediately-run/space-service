@@ -245,7 +245,7 @@ function toDocument(store: Store, uid: string, role: Role, subject: string, re: 
  */
 function threadOf(store: Store, roomId: string, re: Mark): number | null {
   const parent = messageAt(store, roomId, re);
-  if (!parent || parent.removed || parent.thread_root === null) return null;
+  if (!parent || parent.removed || parent.kind !== KIND.message || parent.thread_root === null) return null;
   return store.exec<{ removed: number }>('SELECT removed FROM room_messages WHERE room_id = ? AND position = ?', roomId, parent.thread_root).one().removed ? null : parent.thread_root;
 }
 
@@ -491,7 +491,8 @@ export function readThread(store: Store, uid: string, q: ThreadQuery, on: Readon
   const root = messageAt(store, room.id, q.root);
   const after = q.after ? messageAt(store, room.id, q.after) : root;
   if (!root || !after) return gone(store, room.id);
-  if (root.thread_root !== root.position || after.thread_root !== root.position) return fail(ERROR.invalid);
+  // The service's own rows may point into a thread; they are in no page of it.
+  if (root.thread_root !== root.position || after.thread_root !== root.position || after.kind !== KIND.message) return fail(ERROR.invalid);
 
   const shownRoot = rootRow(store, root, uid);
   const rows = store.exec<MessageRow>(REPLIES, room.id, root.position, after.position, q.limit + 1).toArray();

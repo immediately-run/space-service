@@ -450,6 +450,8 @@ export function parseRoomSend(body: unknown): RoomSend | typeof ERROR.tooLarge |
   if (body.re !== undefined && body.re !== null && !re) return null;
   if (body.roomId !== undefined) {
     if (!onlyFields(body, 'roomId', 'audienceRevision', 'retryKey', 'body', 're') || !isRoomId(body.roomId) || !isSeq(body.audienceRevision)) return null;
+    // A lost parent must not store a new root under the reply's retry key. A comment's null is none.
+    if (body.re === null) return null;
     const content: Content = { body: body.body, loci: [], re, audience: body.audienceRevision };
     if (byteLength(PAYLOAD_FORMS[CHANNEL_FORM].write(content)) > MAX_MESSAGE_BYTES) return ERROR.tooLarge;
     return { roomId: body.roomId, retryKey: body.retryKey, content };
@@ -508,7 +510,7 @@ export function parseRoomRead(body: unknown): RoomReadQuery | null {
 export type RootsQuery = Pick<RoomReadQuery, 'roomId' | 'after' | 'limit'>;
 
 export function parseReadRoots(body: unknown): RootsQuery | null {
-  return isObject(body) && onlyFields(body, 'roomId', 'after', 'limit') ? parseRoomRead(body) : null;
+  return isObject(body) && onlyFields(body, 'roomId', 'after', 'limit') && body.limit !== null ? parseRoomRead(body) : null;
 }
 
 /** The next replies to one root, after a message of that thread. */

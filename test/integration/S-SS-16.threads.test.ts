@@ -212,7 +212,7 @@ it('S-SS-16: a mark that no message has is gone, and one of another list is refu
   for (const after of [reply, announcement]) expect((await roots(owner, { after })).body).toEqual(invalid);
   for (const root of [reply, announcement]) expect((await thread(owner, root)).body).toEqual(invalid);
   for (const after of [b, inB, announcement]) expect((await thread(owner, a, { after })).body).toEqual(invalid);
-  for (const more of [{ at: a }, { limit: 0 }, { limit: 101 }, { after: null }, { extra: 1 }]) {
+  for (const more of [{ at: a }, { limit: 0 }, { limit: 101 }, { limit: null }, { after: null }, { extra: 1 }]) {
     expect((await roots(owner, more)).body).toEqual(invalid);
     expect((await thread(owner, a, more)).body).toEqual(invalid);
   }
@@ -234,6 +234,25 @@ it('S-SS-16: a mark that no message has is gone, and one of another list is refu
   await switchOn(spaceId, SEND);
   expect([(await roots(w)).status, (await thread(w, a)).status]).toEqual([503, 503]);
   expect((await roots(r)).text).toBe(FORBIDDEN);
+});
+
+it('S-SS-16: a row of the service that points into a thread is no message of it', async () => {
+  const t = await threads();
+  const { spaceId, id, owner, w, r, say, said, thread, summaryOf } = t;
+  const a = await said(w, 'a');
+  const reply = await said(r, 'reply', a);
+  // No verb writes such a row yet. Events will (IR-338), and the schema allows it already.
+  const event: Mark = { position: 3, id: 'event' };
+  await withCore(spaceId, (core) => {
+    core.store.exec("INSERT INTO room_messages (room_id, position, id, sender, ts, kind, form, payload, thread_root) VALUES (?, ?, ?, 'user:w', 1, ?, 1, ?, ?)", id, event.position, event.id, KIND.removed, JSON.stringify({ body: 'event' }), a.position).toArray();
+    core.store.exec('UPDATE rooms SET head = ? WHERE id = ?', event.position, id).toArray();
+  });
+  const after = await said(w, 'after', a);
+  expect(after.position).toBe(event.position + 1);
+  expect((await say(r, 'no', event)).body.error).toBe('gone');
+  expect((await thread(owner, a, { after: event })).body).toEqual({ error: 'invalid' });
+  expect((await thread(owner, a)).body.messages.map((m: RoomMessage) => m.mark)).toEqual([reply, after]);
+  expect(await summaryOf(a)).toMatchObject({ replies: 2, last: { mark: after } });
 });
 
 it('S-SS-16: in a full channel a sparse thread and the roots are found by their indexes', async () => {

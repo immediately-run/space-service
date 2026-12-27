@@ -129,10 +129,10 @@ export class SpaceClient {
   roomCreate = (createKey: string, name: string) => this.call<{ roomId: string }>(VERB.roomCreate, { createKey, name });
   /** `audienceRevision` is that of the readers the sender was shown. Send again with exactly the same. */
   channelSend = (m: { roomId: string; audienceRevision: number; retryKey: string; body: string; re?: Mark }) => this.call<Receipt>(VERB.roomSend, m);
-  /** `revision` is that of the settings the change was decided on; `conflict` asks to read them again. */
   /** The channel's threads, and one of them. The positions have gaps: only `roomRead` replays a room. */
   readRoots = (roomId: string, o: { after?: Mark; limit?: number } = {}) => this.call<RootsPage>(VERB.readRoots, { roomId, ...o });
   readThread = (roomId: string, root: Mark, o: { after?: Mark; limit?: number } = {}) => this.call<ThreadPage>(VERB.readThread, { roomId, root, ...o });
+  /** `revision` is that of the settings the change was decided on; `conflict` asks to read them again. */
   roomManage = (roomId: string, revision: number, change: ChannelChange) => this.call<{ revision: number }>(VERB.roomManage, { roomId, revision, change });
   roomSelf = (roomId: string, change?: OwnDecline) => this.call<OwnDecline>(VERB.roomSelf, { roomId, change });
   /** For the host's own list: it names channels the caller cannot read. */
