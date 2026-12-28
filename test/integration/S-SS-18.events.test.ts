@@ -237,8 +237,14 @@ it('S-SS-18: an event adds no reply, names no replier, and leaves both lists of 
   expect(await now(reply)).toMatchObject({ body: 'better', root: a });
 });
 
-it('S-SS-18: a full channel removes a message while it is edited: no text, no reaction, and one announcement (G-TC-2)', async () => {
-  const { w, r, r2, owner, said, edit, react, remove, now, log, read, holding, countsAgree } = await events({ roomMessages: 7 });
+// Six places are taken when the race starts, so the edit finds one more or none.
+it.each([
+  { places: 7, sentFirst: 'edit' },
+  { places: 7, sentFirst: 'removal' },
+  { places: 6, sentFirst: 'edit' },
+  { places: 6, sentFirst: 'removal' },
+])('S-SS-18: a channel of $places messages removes one while it is edited, $sentFirst sent first: no text, no reaction, and one announcement (G-TC-2)', async ({ places, sentFirst }) => {
+  const { w, r, r2, owner, said, edit, react, remove, now, log, read, holding, countsAgree } = await events({ roomMessages: places });
   const secret = () => `secret-${crypto.randomUUID()}`;
   const [original, second, racing] = [secret(), secret(), secret()];
   const kept = await said(r, 'kept');
@@ -249,10 +255,13 @@ it('S-SS-18: a full channel removes a message while it is edited: no text, no re
   await react(w, 'kept', kept, 'thanks');
   expect(await holding(second)).toEqual(['room_messages']);
 
-  // The last place in the channel. The edit gets it or comes too late.
-  const [edited, removed] = await Promise.all([edit(w, a, 'a', first, racing, 'e2'), remove(owner, a)]);
+  // The edit takes the last place, or is told that there is none, or comes too late.
+  const editing = () => edit(w, a, 'a', first, racing, 'e2');
+  let edited: ApiResult, removed: ApiResult;
+  if (sentFirst === 'edit') [edited, removed] = await Promise.all([editing(), remove(owner, a)]);
+  else [removed, edited] = await Promise.all([remove(owner, a), editing()]);
   expect(removed.status).toBe(200);
-  expect(['gone', undefined]).toContain(edited.body.error);
+  expect(['gone', places === 7 ? undefined : 'quotaExceeded']).toContain(edited.body.error);
   for (const text of [original, second, racing]) expect(await holding(text)).toEqual([]);
   const raw = await log(r);
   expect(raw.filter((m) => m.kind === KIND.removed)).toMatchObject([{ re: a }]);
@@ -266,6 +275,7 @@ it('S-SS-18: a full channel removes a message while it is edited: no text, no re
   await countsAgree();
 
   // Every retry finds that its message is removed, whatever it says now. Nothing brings it back.
+  expect((await editing()).body).toMatchObject(edited.status === 200 ? { mark: edited.body.mark, removed: true } : { error: 'gone' });
   expect((await edit(w, a, 'a', a, second, 'e1')).body).toMatchObject({ mark: first, removed: true });
   expect((await edit(w, a, 'other', a, 'other text', 'e1')).body).toMatchObject({ mark: first, removed: true });
   expect((await react(r, 'like', a, 'like', false)).body).toMatchObject({ removed: true });
