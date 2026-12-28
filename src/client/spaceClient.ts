@@ -1,13 +1,15 @@
 // spaceClient.ts — the verbs of the wire contract (STORE_PORTABILITY_SPEC §5.5.3) over HTTP, for
 // one space and one token holder. Runtime-neutral: it uses `fetch`.
 import { feedPath, verbPath } from '../core/http';
-import { ERROR, OP, VERB, type ArchivedComments, type Ceiling, type ChannelChange, type ChannelRow, type ErrorCode, type Mark, type Move, type Right, type Role, type RoomLimits, type RoomMessage, type SpaceKind, type ThreadRoot, type Verb, type Who } from '../core/protocol';
+import { ERROR, OP, VERB, type ArchivedComments, type Ceiling, type ChannelChange, type ChannelRow, type CurrentMessage, type ErrorCode, type Mark, type Move, type Right, type Role, type RoomEvent, type RoomLimits, type RoomMessage, type SpaceKind, type ThreadRoot, type Verb, type Who } from '../core/protocol';
 
 /** What an error may carry besides its code; each code's own fields are in protocol.ts. */
 export interface ErrorDetail {
   paths?: string[];
   first?: Mark;
   last?: Mark;
+  /** The revision that an edit has to name. */
+  revision?: Mark;
   limitBytes?: number;
   who?: Who;
   limit?: keyof RoomLimits;
@@ -37,11 +39,12 @@ export interface Receipt {
   mark: Mark;
   removed?: true;
 }
+export type SentEvent = (RoomEvent & { kind: 'edit'; originalKey: string }) | (RoomEvent & { kind: 'reaction' });
 type Gone = { gone: true; first?: Mark; last?: Mark };
 export type RoomPage = { gone?: undefined; messages: RoomMessage[]; more: boolean } | Gone;
 /** `last` is the mark to go on after; null on an empty page. */
 export type RootsPage = { gone?: undefined; roots: ThreadRoot[]; last: Mark | null; more: boolean } | Gone;
-export type ThreadPage = { gone?: undefined; root: ThreadRoot; messages: RoomMessage[]; last: Mark | null; more: boolean } | Gone;
+export type ThreadPage = { gone?: undefined; root: ThreadRoot; messages: CurrentMessage[]; last: Mark | null; more: boolean } | Gone;
 
 /** Who can read a channel, to show before a message is written, and the revision to send with it. */
 export interface ChannelReaders {
@@ -129,6 +132,8 @@ export class SpaceClient {
   roomCreate = (createKey: string, name: string) => this.call<{ roomId: string }>(VERB.roomCreate, { createKey, name });
   /** `audienceRevision` is that of the readers the sender was shown. Send again with exactly the same. */
   channelSend = (m: { roomId: string; audienceRevision: number; retryKey: string; body: string; re?: Mark }) => this.call<Receipt>(VERB.roomSend, m);
+  /** An edit of the caller's own message, with the key it was sent under, or a reaction as it is to be. Send again as above. */
+  channelEvent = (m: { roomId: string; audienceRevision: number; retryKey: string; target: Mark; event: SentEvent }) => this.call<Receipt>(VERB.roomEvent, m);
   /** The channel's threads, and one of them. The positions have gaps: only `roomRead` replays a room. */
   readRoots = (roomId: string, o: { after?: Mark; limit?: number } = {}) => this.call<RootsPage>(VERB.readRoots, { roomId, ...o });
   readThread = (roomId: string, root: Mark, o: { after?: Mark; limit?: number } = {}) => this.call<ThreadPage>(VERB.readThread, { roomId, root, ...o });

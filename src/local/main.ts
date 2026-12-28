@@ -1,6 +1,6 @@
 // main.ts — start the space service as a Node process (STORE_PORTABILITY_SPEC §10.1, Model A):
 //
-//   npm start -- --data-dir ./data --public-key-file ./platform.pub.pem --audience <aud> [--port 8787] [--host 127.0.0.1] [--channels read,send]
+//   npm start -- --data-dir ./data --public-key-file ./platform.pub.pem --audience <aud> [--port 8787] [--host 127.0.0.1] [--channels read,send,event]
 //
 // It trusts exactly one key: the public key in --public-key-file.
 import { readFileSync } from 'node:fs';
