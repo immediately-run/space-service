@@ -856,7 +856,8 @@ export function parseClientFrame(text: unknown): ClientFrame | null {
 export function parseServerFrame(text: unknown): ServerFrame | null {
   const x = parseJson(text);
   if (!x || typeof x.type !== 'string' || !Object.hasOwn(FRAME, x.type) || x.type === FRAME.hello || x.type === FRAME.ping) return null;
-  if (x.type === FRAME.changed) return x.what === ROOMS_CHANGED && onlyFields(x, 'type', 'what') ? { type: FRAME.changed, what: ROOMS_CHANGED } : null;
+  // A field that a later service adds must not make this client miss a loss of access.
+  if (x.type === FRAME.changed) return x.what === ROOMS_CHANGED ? { type: FRAME.changed, what: ROOMS_CHANGED } : null;
   if (x.type === FRAME.room) {
     const latest = parseMark(x.latest);
     const threadRoot = x.threadRoot === undefined ? undefined : parseMark(x.threadRoot);

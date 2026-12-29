@@ -270,3 +270,53 @@ it('does not enable room refresh on a legacy service or on the final access fram
   expect(roomRefresh).not.toHaveBeenCalled();
   client.stop();
 });
+
+it('a roomAccessChanged listener that throws keeps neither revoked nor the reconnect from happening', async () => {
+  const roomRefresh = vi.fn();
+  const roomAccessChanged = vi.fn(() => {
+    throw new Error('listener');
+  });
+  const client = make({ events: { ...events, roomRefresh, roomAccessChanged } });
+  const access = accessFrame('reader', 0, { rooms: ROOMS_VERSION });
+  client.start();
+  const socket = await opened();
+  socket.frame(access);
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(() => socket.frame(JSON.stringify({ ...JSON.parse(ROOMS_CHANGED_FRAME), since: 1 }))).toThrow('listener'); // With a field of a later version.
+  await vi.advanceTimersByTimeAsync(0);
+  expect(roomRefresh.mock.calls.at(-1)).toEqual([1, []]);
+
+  expect(() => socket.emit('close')).toThrow('listener');
+  await vi.advanceTimersByTimeAsync(250);
+  const resumed = await opened();
+  expect(FakeSocket.all).toHaveLength(2);
+  resumed.frame(access);
+  expect(() => resumed.frame(REVOKED_FRAME)).toThrow('listener');
+  expect(revoked).toEqual(['revoked']);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('a roomAccessChanged listener may stop the client, or start it again', async () => {
+  let client: FeedClient;
+  let react = () => client.stop();
+  client = make({ events: { ...events, roomRefresh: () => {}, roomAccessChanged: () => react() } });
+  const access = accessFrame('reader', 0, { rooms: ROOMS_VERSION });
+  client.start();
+  const socket = await opened();
+  socket.frame(access);
+  socket.frame(ROOMS_CHANGED_FRAME);
+  expect(vi.getTimerCount()).toBe(0);
+
+  client.start();
+  (await opened()).frame(access);
+  react = () => {
+    react = () => {};
+    client.stop();
+    client.start();
+  };
+  FakeSocket.all.at(-1)!.emit('close');
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(FakeSocket.all).toHaveLength(3); // One connection for the loss, not a second from the retry.
+  client.stop();
+});

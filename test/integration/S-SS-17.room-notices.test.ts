@@ -1,6 +1,8 @@
 import { hibernate, withCore } from '#host';
 import { expect, it } from 'vitest';
-import { CEILING, CHANNEL_PART, CLOSE, FRAME, ROOMS_CHANGED, ROOMS_VERSION, helloFrame, type Mark } from '../../src/core/protocol';
+import { publishRoom } from '../../src/core/feed';
+import type { Ports } from '../../src/core/ports';
+import { CEILING, CHANNEL_PART, CLOSE, FRAME, ROOMS_CHANGED, ROOMS_VERSION, helloFrame, ok, type Mark } from '../../src/core/protocol';
 import { channel, switchOn } from '../lib/channels';
 import { api, connect, hello, mint, setClock } from '../lib/harness';
 
@@ -130,6 +132,58 @@ it('S-SS-17: an edit and a reaction point to their thread, once, and only when s
   expect(await reader.settle()).toEqual([{ type: FRAME.room, roomId: id, latest: last, threadRoot: root }]);
   expect((await event(w, 'gone', reply, like(true))).status).toBe(410);
   for (const quiet of [reader, denied, legacy]) expect(await quiet.settle()).toEqual([]);
+});
+
+it('S-SS-17: every way to lose a room tells the sockets of who lost it, and only those that asked', async () => {
+  const { spaceId, owner, w, r, r2, co, manage, send, role, unshare } = await channel();
+  expect((await manage(w, { op: 'grant', to: 'everyone', right: 'r' })).status).toBe(200);
+  expect((await manage(w, { op: 'grant', to: ['user:r2'], right: 'r' })).status).toBe(200);
+  const [lost, named, anchor, other] = await Promise.all([r, r2, owner, co].map((token) => hello(spaceId, token, 0, ROOMS_VERSION)));
+  const legacy = await hello(spaceId, r, 0);
+  const all = [lost, named, anchor, other, legacy];
+  await Promise.all(all.map((s) => s.settle()));
+  const told = async (...who: typeof all) => {
+    for (const s of all) expect(await s.settle()).toEqual(who.includes(s) ? [{ type: FRAME.changed, what: ROOMS_CHANGED }] : []);
+  };
+
+  expect((await manage(owner, { op: 'restrict', uids: ['user:r'], ceiling: CEILING.none })).status).toBe(200);
+  await told(lost);
+  await send(w, 'restricted');
+  for (const s of [lost, legacy]) expect(await s.settle()).toEqual([]);
+  for (const s of [named, anchor, other]) expect(await s.settle()).toHaveLength(1);
+
+  expect((await manage(owner, { op: 'unrestrict', uids: ['user:r'] })).status).toBe(200);
+  await told();
+  expect((await manage(w, { op: 'withdraw', from: 'everyone' })).status).toBe(200);
+  await told(lost, other); // `named` still has a grant of their own.
+
+  // Who changes role or leaves the space loses the socket itself, as without rooms.
+  expect((await role('r2', 'writer')).status).toBe(200);
+  expect(await named.next()).toEqual({ type: FRAME.access, role: 'writer', seq: 0 });
+  expect(await named.closed).toMatchObject({ code: CLOSE.access.code });
+  expect((await unshare('r')).status).toBe(200);
+  for (const s of [lost, legacy]) {
+    expect(await s.next()).toEqual({ type: FRAME.revoked });
+    expect(await s.closed).toMatchObject({ code: CLOSE.revoked.code });
+  }
+  await send(w, 'after');
+  expect(await anchor.settle()).toHaveLength(1);
+  expect(await other.settle()).toEqual([]);
+  for (const s of [lost, named, legacy]) expect(s.drain()).toEqual([]);
+});
+
+it.each(['contact', 'proposal'])('S-SS-17: a space marked %s has no channel notices, not even of a removal', async (purpose) => {
+  const { spaceId, id, owner, w, send } = await channel();
+  const { mark } = (await send(w, 'before')).body;
+  const feed = await hello(spaceId, w, 0, ROOMS_VERSION);
+  await feed.settle();
+  // As S-SS-15 does it: no invitation service runs here.
+  await withCore(spaceId, ({ store }) => void store.exec('UPDATE space SET purpose = ?', purpose).toArray());
+  expect((await api(spaceId, owner, 'roomRemove', { roomId: id, mark })).status).toBe(403);
+  await withCore(spaceId, (core) => {
+    publishRoom((core as unknown as { ports: Ports }).ports, { ...ok(), notice: { roomId: id, latest: mark } }, core.channels);
+  });
+  expect(await feed.settle()).toEqual([]);
 });
 
 it('S-SS-17: a channel notice goes with the read switch; archive and negotiation leave comments independent', async () => {

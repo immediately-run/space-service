@@ -140,10 +140,12 @@ export class FeedClient {
     if (this.roomAccess) this.opts.events.roomRefresh?.(this.roomAccessGeneration, hints);
   }
 
+  /** The listener comes last: it may throw, or stop this client. */
   private invalidateRooms(): void {
     this.cancelRoomFlush();
     this.hintedRooms.clear();
     const generation = ++this.roomAccessGeneration;
+    this.refreshRooms();
     this.opts.events.roomAccessChanged?.(generation);
   }
 
@@ -185,8 +187,11 @@ export class FeedClient {
   private fail(reason: RevokedReason): void {
     if (this.revoked) return;
     this.revoked = reason;
-    this.stop();
-    this.opts.events.revoked?.(reason);
+    try {
+      this.stop();
+    } finally {
+      this.opts.events.revoked?.(reason);
+    }
   }
 
   private armWatchdog(): void {
@@ -253,26 +258,19 @@ export class FeedClient {
   private reconnect(): void {
     this.generation++;
     this.drop();
-    this.clearRoomAccess();
-    if (!this.running) return;
     if (this.retry !== undefined) this.timers.clear(this.retry);
     this.retry = this.timers.set(() => {
       this.retry = undefined;
       if (this.running) void this.connect();
     }, this.backoff);
     this.backoff = Math.min(this.backoff * 2, this.opts.maxBackoffMs ?? 5000);
+    this.clearRoomAccess();
   }
 
   private receive(data: unknown): void {
     const frame = parseServerFrame(data);
     if (!frame) return;
     const { events } = this.opts;
-    if (frame.type === FRAME.changed || frame.type === FRAME.room) {
-      if (!this.roomAccess) return;
-      if (frame.type === FRAME.changed) this.invalidateRooms();
-      else this.hintedRooms.add(frame.roomId);
-      this.refreshRooms();
-    }
     if (frame.type === FRAME.access) {
       if (this.admitted) this.clearRoomAccess(); // Role change: the service is about to close.
       else if (events.roomRefresh && frame.rooms === ROOMS_VERSION) {
@@ -318,9 +316,14 @@ export class FeedClient {
         return this.fail('revoked');
       case FRAME.forbidden:
         return this.fail('forbidden');
-      case FRAME.heartbeat:
       case FRAME.room:
+        if (!this.roomAccess) return;
+        this.hintedRooms.add(frame.roomId);
+        return this.refreshRooms();
       case FRAME.changed:
+        if (this.roomAccess) this.invalidateRooms();
+        return;
+      case FRAME.heartbeat:
         return;
     }
   }
