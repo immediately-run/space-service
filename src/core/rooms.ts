@@ -6,7 +6,7 @@
 // also in a thread (threads.ts), which has no order of its own. An edit or a reaction there is stored
 // as a message too, about another one (events.ts).
 //
-// Rooms are apart from files: nothing here changes a file, takes a `seq` or reaches the feed.
+// Rooms are apart from files: nothing here changes a file or takes a `seq`.
 // The caller's membership was read from the space's tables in this same turn (space.ts).
 import { current, erase, happened, lastEdit } from './events';
 import * as files from './files';
@@ -43,6 +43,7 @@ import {
   type RoomInfoQuery,
   type RoomLimits,
   type RoomMessage,
+  type RoomNotice,
   type RoomPageQuery,
   type RoomReadQuery,
   type RoomRemoval,
@@ -112,7 +113,21 @@ function readableRoom(store: Store, roomId: string, uid: string): RoomRow | null
   return room && rightOf(store, room, uid) ? room : null;
 }
 
+/** Whether a uid may read this room, archived or not, by the database in the turn that asks. */
+export function readersOf(store: Store, roomId: string): (uid: string) => boolean {
+  const room = roomById(store, roomId);
+  return (uid) => room !== null && members.roleOf(store, uid) !== null && rightOf(store, room, uid) !== null;
+}
+
+/** Who gets the notices of a live room: its readers, and of a channel only while reading is on. */
+export function noticeAudience(store: Store, roomId: string, includeChannels: boolean): (uid: string) => boolean {
+  const room = roomById(store, roomId);
+  if (!room || room.archived || (!room.is_comments && !includeChannels)) return () => false;
+  return readersOf(store, roomId);
+}
+
 const markOf = (m: { position: number; id: string }): Mark => ({ position: m.position, id: m.id });
+const rootMark = (m: MessageRow): Mark | undefined => m.thread_root === null || m.root_id === null ? undefined : { position: m.thread_root, id: m.root_id };
 
 /** The message a mark names, or null: the position and the id must both match (R-MB-8). */
 function messageAt(store: Store, roomId: string, mark: Mark): MessageRow | null {
@@ -238,7 +253,7 @@ const receipt = (m: { room_id: string; position: number; id: string; removed: nu
 /** Where a new message goes: the room, and `open` for its id, which may first have to make the room. */
 interface Destination {
   room: RoomRow | null;
-  thread: Thread;
+  thread: Mark | 'own' | null;
   open(): string;
 }
 
@@ -257,10 +272,12 @@ function toDocument(store: Store, uid: string, role: Role, subject: string, re: 
  * The thread that a reply to `re` joins, or null when nobody can answer it: a message that is not in
  * this channel, was removed, is the service's own, or stands in a thread whose root was removed.
  */
-function threadOf(store: Store, roomId: string, re: Mark): number | null {
+function threadOf(store: Store, roomId: string, re: Mark): Mark | null {
   const parent = messageAt(store, roomId, re);
-  if (!parent || parent.removed || parent.kind !== KIND.message || parent.thread_root === null) return null;
-  return store.exec<{ removed: number }>('SELECT removed FROM room_messages WHERE room_id = ? AND position = ?', roomId, parent.thread_root).one().removed ? null : parent.thread_root;
+  if (!parent || parent.removed || parent.kind !== KIND.message) return null;
+  const root = rootMark(parent);
+  if (!root || store.exec<{ removed: number }>('SELECT removed FROM room_messages WHERE room_id = ? AND position = ?', roomId, root.position).one().removed) return null;
+  return root;
 }
 
 /**
@@ -302,6 +319,9 @@ function isStored({ kind, form, payload }: MessageRow, sent: Kind, content: Cont
   return write(content) === payload && (read(payload).re === null) === (content.re === null);
 }
 
+/** Internal result: only the Reply body belongs on the HTTP wire. */
+export type RoomMutation = Reply & { notice?: RoomNotice };
+
 /**
  * Store one message, once. The order of the checks is part of the contract: a send that was stored
  * before is answered from the stored message whatever has changed since — the space, the document,
@@ -309,7 +329,7 @@ function isStored({ kind, form, payload }: MessageRow, sent: Kind, content: Cont
  * Only two things come before: the rate, because retries are what it has to bound, and the right
  * to read the room the message is in.
  */
-export function send(store: Store, uid: string, role: Role, q: RoomSend, limits: RoomLimits, on: ReadonlySet<ChannelPart>, now: number): Reply {
+export function send(store: Store, uid: string, role: Role, q: RoomSend, limits: RoomLimits, on: ReadonlySet<ChannelPart>, now: number): RoomMutation {
   return store.transaction(() => {
     const wait = overRate(store, uid, 'senderRate', limits, now);
     if (wait) return wait;
@@ -328,9 +348,9 @@ export function send(store: Store, uid: string, role: Role, q: RoomSend, limits:
     if (limit) return fail(ERROR.quotaExceeded, { limit });
 
     const roomId = to.open();
-    const mark = append(store, roomId, { sender: uid, ts: now, retryKey: q.retryKey, kind: KIND.message, form, content: q.content, thread: to.thread });
+    const mark = append(store, roomId, { sender: uid, ts: now, retryKey: q.retryKey, kind: KIND.message, form, content: q.content, thread: to.thread === 'own' ? 'own' : to.thread?.position ?? null });
     count(store, roomId, uid, bytes, 1);
-    return ok({ roomId, mark });
+    return { ...ok({ roomId, mark }), notice: { roomId, latest: mark, threadRoot: to.thread === 'own' ? mark : to.thread ?? undefined } };
   });
 }
 
@@ -339,7 +359,7 @@ export function send(store: Store, uid: string, role: Role, q: RoomSend, limits:
  * the same order, the same limits, a place and a receipt of its own. Only then comes the message that
  * it is about, which must be an ordinary one that is still there.
  */
-export function event(store: Store, uid: string, q: RoomEventSend, limits: RoomLimits, on: ReadonlySet<ChannelPart>, now: number): Reply {
+export function event(store: Store, uid: string, q: RoomEventSend, limits: RoomLimits, on: ReadonlySet<ChannelPart>, now: number): RoomMutation {
   return store.transaction(() => {
     const wait = overRate(store, uid, 'senderRate', limits, now);
     if (wait) return wait;
@@ -368,7 +388,7 @@ export function event(store: Store, uid: string, q: RoomEventSend, limits: RoomL
     const stored = append(store, room.id, { sender: uid, ts: now, retryKey: q.retryKey, kind: event.kind, form, content: q.content, thread: target.thread_root, target: target.position });
     happened(store, room.id, target.position, uid, event, stored.position);
     count(store, room.id, uid, bytes, 1);
-    return ok({ roomId: room.id, mark: stored });
+    return { ...ok({ roomId: room.id, mark: stored }), notice: { roomId: room.id, latest: stored, threadRoot: rootMark(target) } };
   });
 }
 
@@ -378,7 +398,7 @@ export function event(store: Store, uid: string, q: RoomEventSend, limits: RoomL
  * reactions are erased in the same way, under the one announcement. Works whatever the limits, the
  * setting or the room's state.
  */
-export function remove(store: Store, uid: string, q: RoomRemoval, now: number): Reply {
+export function remove(store: Store, uid: string, q: RoomRemoval, now: number): RoomMutation {
   return store.transaction(() => {
     const room = readableRoom(store, q.roomId, uid);
     if (!room) return FORBIDDEN;
@@ -395,8 +415,8 @@ export function remove(store: Store, uid: string, q: RoomRemoval, now: number): 
     store.exec('UPDATE room_messages SET payload = NULL, removed = 1 WHERE room_id = ? AND position = ?', room.id, m.position).toArray();
     count(store, room.id, m.sender, byteLength(m.payload), -1);
     if (m.thread_root !== null && m.thread_root !== m.position) unreplied(store, room.id, m.thread_root, m.sender);
-    append(store, room.id, { sender: uid, ts: now, retryKey: null, kind: KIND.removed, form: PAYLOAD_FORM, content: { body: 'Message removed', loci: [], re: markOf(m) }, thread: null });
-    return ok();
+    const latest = append(store, room.id, { sender: uid, ts: now, retryKey: null, kind: KIND.removed, form: PAYLOAD_FORM, content: { body: 'Message removed', loci: [], re: markOf(m) }, thread: null });
+    return { ...ok(), notice: { roomId: room.id, latest, threadRoot: rootMark(m) } };
   });
 }
 
@@ -476,7 +496,7 @@ function shown(m: MessageRow, uid: string): RoomMessage {
     body: c?.event ? EVENT_BODY[c.event.kind] : (c?.body ?? ''),
     ...(c?.loci.length ? { loci: c.loci } : {}),
     ...(c?.re ? { re: markOf(c.re) } : {}),
-    ...(m.root_id !== null && m.root_id !== m.id ? { root: { position: m.thread_root!, id: m.root_id } } : {}),
+    ...(m.root_id !== null && m.root_id !== m.id ? { root: rootMark(m) } : {}),
     ...(m.target_id !== null ? { target: { position: m.target_position!, id: m.target_id } } : {}),
     ...(c?.event ? { event: c.event } : {}),
     ...(m.removed ? { removed: true as const } : {}),

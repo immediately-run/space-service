@@ -150,12 +150,12 @@ export class SpaceCore {
       case VERB.roomSend: {
         const q = parseRoomSend(body);
         if (q === ERROR.tooLarge) return fail(ERROR.tooLarge, { limitBytes: MAX_MESSAGE_BYTES });
-        return q ? rooms.send(store, claims.uid, role, q, this.limits, this.channels, this.clock.now()) : fail(ERROR.invalid);
+        return q ? feed.publishRoom(this.ports, rooms.send(store, claims.uid, role, q, this.limits, this.channels, this.clock.now()), this.channels) : fail(ERROR.invalid);
       }
       case VERB.roomEvent: {
         const q = parseRoomEvent(body);
         if (q === ERROR.tooLarge) return fail(ERROR.tooLarge, { limitBytes: MAX_MESSAGE_BYTES });
-        return q ? rooms.event(store, claims.uid, q, this.limits, this.channels, this.clock.now()) : fail(ERROR.invalid);
+        return q ? feed.publishRoom(this.ports, rooms.event(store, claims.uid, q, this.limits, this.channels, this.clock.now()), this.channels) : fail(ERROR.invalid);
       }
       case VERB.roomRead: {
         const q = parseRoomRead(body);
@@ -171,7 +171,7 @@ export class SpaceCore {
       }
       case VERB.roomRemove: {
         const q = parseRoomRemove(body);
-        return q ? rooms.remove(store, claims.uid, q, this.clock.now()) : fail(ERROR.invalid);
+        return q ? feed.publishRoom(this.ports, rooms.remove(store, claims.uid, q, this.clock.now()), this.channels) : fail(ERROR.invalid);
       }
       case VERB.commentPolicy:
         return rooms.policy(store, claims.uid, role);
@@ -194,11 +194,16 @@ export class SpaceCore {
       }
       case VERB.roomManage: {
         const q = parseRoomManage(body);
-        return q ? channels.manage(store, claims.uid, q, this.limits, this.channels, this.clock.now()) : fail(ERROR.invalid);
+        if (!q) return fail(ERROR.invalid);
+        const commit = () => channels.manage(store, claims.uid, q, this.limits, this.channels, this.clock.now());
+        const { op } = q.change;
+        return op === 'withdraw' || op === 'restrict' ? feed.trackRoomAccess(this.ports, q.roomId, commit) : commit();
       }
       case VERB.roomSelf: {
         const q = parseRoomSelf(body);
-        return q ? channels.self(store, claims.uid, q, this.limits, this.clock.now()) : fail(ERROR.invalid);
+        if (!q) return fail(ERROR.invalid);
+        const commit = () => channels.self(store, claims.uid, q, this.limits, this.clock.now());
+        return q.change?.declined ? feed.trackRoomAccess(this.ports, q.roomId, commit) : commit();
       }
       case VERB.roomList: {
         const q = parseRoomPage(body);
@@ -240,7 +245,7 @@ export class SpaceCore {
   message(socket: Socket, text: unknown): Promise<void> {
     return session.message(this.ports, socket, text, (claims, hello) => {
       const role = members.roleOf(this.ports.store, claims.uid);
-      if (role) feed.admit(this.ports, socket, claims, role, hello.sinceSeq);
+      if (role) feed.admit(this.ports, socket, claims, role, hello, this.channels);
       return role !== null;
     });
   }

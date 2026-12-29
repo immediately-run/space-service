@@ -41,6 +41,8 @@ export interface Attachment {
   role: Role | null;
   /** Epoch milliseconds at which the socket is closed. */
   exp: number;
+  /** Negotiated room feed version, not a room grant. */
+  rooms?: number;
   /** The core has closed this socket; a host may still list it until the close completes. */
   closed?: true;
 }
@@ -70,7 +72,7 @@ export interface Config {
   TOKEN_PUBLIC_KEY_PEM?: string;
   /** The `aud` a token must carry. Absent, no token is accepted. */
   TOKEN_AUDIENCE?: string;
-  /** The parts of channels that are on, `read` and `send`, with a comma between. Absent, none is. */
+  /** The parts of channels that are on: `read`, `send`, `event`, comma-separated. Absent, none is. */
   CHANNELS?: string;
 }
 

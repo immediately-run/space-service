@@ -1,6 +1,6 @@
 // cloudflare.ts — the conformance suite's Cloudflare host: the Worker and its Durable Objects in
 // workerd, through @cloudflare/vitest-plugin.
-import { abortAllDurableObjects, env, reset as resetStorage, runInDurableObject } from 'cloudflare:test';
+import { abortAllDurableObjects, env, evictDurableObject, reset as resetStorage, runInDurableObject } from 'cloudflare:test';
 import { exports } from 'cloudflare:workers';
 import type { Space } from '../../src/cloudflare/space';
 import { feedPath } from '../../src/core/http';
@@ -38,6 +38,11 @@ export const keepData = (): Promise<void> => Promise.resolve();
 /** Stop every object, keeping its storage: the next request starts it again. */
 export function restart(): Promise<void> {
   return abortAllDurableObjects();
+}
+
+/** Tear down the object instance, keeping the hibernatable sockets and attachments. */
+export function hibernate(spaceId: string): Promise<void> {
+  return evictDurableObject(env.SPACE.get(env.SPACE.idFromName(spaceId)));
 }
 
 export function reset(): Promise<void> {

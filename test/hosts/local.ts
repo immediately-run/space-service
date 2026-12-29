@@ -83,6 +83,9 @@ export async function restart(): Promise<void> {
   await start();
 }
 
+/** Node holds sockets open in memory; run the same before/after scenario without eviction. */
+export const hibernate = (_spaceId: string): Promise<void> => Promise.resolve();
+
 export async function reset(): Promise<void> {
   await stop();
   if (dataDir !== MEMORY) rmSync(dataDir, { recursive: true, force: true });

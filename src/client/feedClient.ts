@@ -6,7 +6,7 @@
 // `opId`, and holds the fail-closed rule (R-STORE-3): a feed from which no frame has arrived for
 // CHANNEL_LOST_MS is reported as revoked, whatever the reason for the silence.
 import type { Clock } from '../core/ports';
-import { CHANNEL_LOST_MS, FRAME, PING_FRAME, PING_INTERVAL_MS, helloFrame, parseServerFrame, type DeltaChange, type Doc, type Role } from '../core/protocol';
+import { CHANNEL_LOST_MS, FRAME, PING_FRAME, PING_INTERVAL_MS, ROOMS_VERSION, ROOM_REFRESH_INTERVAL_MS, helloFrame, parseServerFrame, type DeltaChange, type Doc, type Role, type RoomFeedAccess } from '../core/protocol';
 
 /** The part of the WebSocket API the client uses; browsers', Node's and `ws`'s all fit. */
 export interface WebSocketLike {
@@ -40,6 +40,10 @@ export interface FeedEvents {
   access?(role: Role, seq: number): void;
   /** Terminal: the client has stopped. Tear the mount down. */
   revoked?(reason: RevokedReason): void;
+  /** Drop cached authority and ignore outstanding results from earlier generations. */
+  roomAccessChanged?(generation: number): void;
+  /** Reconcile from authoritative heads and each room's own cursor. IDs only prioritize reads. */
+  roomRefresh?(generation: number, hintedRooms: readonly string[]): void;
   /** Every frame as it arrives, for measurement. */
   frame?(type: string): void;
 }
@@ -64,6 +68,10 @@ export class FeedClient {
   /** The last seq this client has fully received; undefined before the first snapshot. */
   seq: number | undefined;
   role: Role | null = null;
+  /** Null until the current socket negotiates rooms; never itself a room grant. */
+  roomAccess: RoomFeedAccess | null = null;
+  /** Advances on invalidation even when no room access listener is registered. */
+  roomAccessGeneration = 0;
   /** When the last frame arrived (or when the client started), by its Clock. */
   lastFrameAt = 0;
   /** Set once the client has reported `revoked`. */
@@ -77,6 +85,9 @@ export class FeedClient {
   private watchdog: unknown;
   private pinger: unknown;
   private retry: unknown;
+  private roomPoll: unknown;
+  private roomFlush: unknown;
+  private readonly hintedRooms = new Set<string>();
   private readonly pending = new Set<string>();
   private partial: Doc[] = [];
   /** The current socket's hello was accepted. */
@@ -105,6 +116,52 @@ export class FeedClient {
     for (const t of [this.watchdog, this.pinger, this.retry]) if (t !== undefined) this.timers.clear(t);
     this.watchdog = this.pinger = this.retry = undefined;
     this.drop();
+    this.clearRoomAccess();
+  }
+
+  /** On focus or resume, ask for a head refresh even if no notice arrived. */
+  refreshRooms(): void {
+    if (!this.roomAccess || this.roomFlush !== undefined) return;
+    this.roomFlush = this.timers.set(() => {
+      this.roomFlush = undefined;
+      this.flushRooms();
+    }, 0);
+  }
+
+  private cancelRoomFlush(): void {
+    if (this.roomFlush !== undefined) this.timers.clear(this.roomFlush);
+    this.roomFlush = undefined;
+  }
+
+  private flushRooms(): void {
+    this.cancelRoomFlush();
+    const hints = [...this.hintedRooms];
+    this.hintedRooms.clear();
+    if (this.roomAccess) this.opts.events.roomRefresh?.(this.roomAccessGeneration, hints);
+  }
+
+  /** The listener comes last: it may throw, or stop this client. */
+  private invalidateRooms(): void {
+    this.cancelRoomFlush();
+    this.hintedRooms.clear();
+    const generation = ++this.roomAccessGeneration;
+    this.refreshRooms();
+    this.opts.events.roomAccessChanged?.(generation);
+  }
+
+  private clearRoomAccess(): void {
+    if (!this.roomAccess) return;
+    this.roomAccess = null;
+    if (this.roomPoll !== undefined) this.timers.clear(this.roomPoll);
+    this.roomPoll = undefined;
+    this.invalidateRooms();
+  }
+
+  private pollRooms(): void {
+    this.roomPoll = this.timers.set(() => {
+      this.pollRooms();
+      this.flushRooms();
+    }, ROOM_REFRESH_INTERVAL_MS);
   }
 
   /** Expect a delta carrying `opId`: a write this holder is about to make. */
@@ -130,8 +187,11 @@ export class FeedClient {
   private fail(reason: RevokedReason): void {
     if (this.revoked) return;
     this.revoked = reason;
-    this.stop();
-    this.opts.events.revoked?.(reason);
+    try {
+      this.stop();
+    } finally {
+      this.opts.events.revoked?.(reason);
+    }
   }
 
   private armWatchdog(): void {
@@ -179,7 +239,7 @@ export class FeedClient {
     socket.addEventListener('open', () => {
       if (!current()) return;
       try {
-        socket.send(helloFrame(token, this.seq));
+        socket.send(helloFrame(token, this.seq, this.opts.events.roomRefresh ? ROOMS_VERSION : undefined));
       } catch {
         // The close handler reconnects.
       }
@@ -189,7 +249,6 @@ export class FeedClient {
     });
     const lost = () => {
       if (!current()) return;
-      this.socket = null;
       this.reconnect();
     };
     socket.addEventListener('close', lost);
@@ -205,12 +264,21 @@ export class FeedClient {
       if (this.running) void this.connect();
     }, this.backoff);
     this.backoff = Math.min(this.backoff * 2, this.opts.maxBackoffMs ?? 5000);
+    this.clearRoomAccess();
   }
 
   private receive(data: unknown): void {
     const frame = parseServerFrame(data);
     if (!frame) return;
     const { events } = this.opts;
+    if (frame.type === FRAME.access) {
+      if (this.admitted) this.clearRoomAccess(); // Role change: the service is about to close.
+      else if (events.roomRefresh && frame.rooms === ROOMS_VERSION) {
+        this.roomAccess = { rooms: frame.rooms, channels: frame.channels };
+        this.refreshRooms();
+        this.pollRooms();
+      }
+    }
     events.frame?.(frame.type);
     if (frame.type === FRAME.access) {
       // Admitted — which is not yet proof the feed works. A socket that is admitted and then
@@ -248,6 +316,13 @@ export class FeedClient {
         return this.fail('revoked');
       case FRAME.forbidden:
         return this.fail('forbidden');
+      case FRAME.room:
+        if (!this.roomAccess) return;
+        this.hintedRooms.add(frame.roomId);
+        return this.refreshRooms();
+      case FRAME.changed:
+        if (this.roomAccess) this.invalidateRooms();
+        return;
       case FRAME.heartbeat:
         return;
     }

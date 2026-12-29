@@ -173,9 +173,9 @@ export async function connect(spaceId: string): Promise<Feed> {
 }
 
 /** A feed socket that has sent its hello. */
-export async function hello(spaceId: string, token: string, sinceSeq?: number): Promise<Feed> {
+export async function hello(spaceId: string, token: string, sinceSeq?: number, rooms?: number): Promise<Feed> {
   const feed = await connect(spaceId);
-  feed.send(helloFrame(token, sinceSeq));
+  feed.send(helloFrame(token, sinceSeq, rooms));
   feed.awaitingHello = true;
   return feed;
 }
