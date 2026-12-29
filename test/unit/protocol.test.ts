@@ -7,6 +7,7 @@ import {
   MAX_PATH_BYTES,
   CHANNEL_FORM,
   PAYLOAD_FORM,
+  EVENT_FORM,
   PAYLOAD_FORMS,
   channelParts,
   accessFrame,
@@ -58,11 +59,26 @@ it('writes a channel message’s content as exactly these bytes, for ever', () =
   expect(CHANNEL_FORM).toBe(3);
 });
 
+it('writes an edit’s and a reaction’s content as exactly these bytes, for ever', () => {
+  // As above. The key that proves an edit is not in them.
+  const base = { body: '', loci: [], re: null, audience: 3, target: { position: 7, id: 'a' } };
+  const golden: [number, Content, string][] = [
+    [EVENT_FORM.edit, { ...base, event: { kind: 'edit', expected: { position: 9, id: 'b' }, body: 'é "hi"' } }, '{"audience":3,"body":"é \\"hi\\"","expected":{"id":"b","position":9},"target":{"id":"a","position":7}}'],
+    [EVENT_FORM.reaction, { ...base, event: { kind: 'reaction', name: 'like', present: false } }, '{"audience":3,"name":"like","present":false,"target":{"id":"a","position":7}}'],
+  ];
+  for (const [form, content, bytes] of golden) {
+    expect(PAYLOAD_FORMS[form].write(content)).toBe(bytes);
+    expect(PAYLOAD_FORMS[form].read(bytes)).toEqual(content);
+  }
+  expect(EVENT_FORM).toEqual({ edit: 4, reaction: 5 });
+});
+
 it('switches on the parts of channels that are named, and nothing for a name it does not know', () => {
   const on = (setting?: string) => [...channelParts(setting)];
   for (const none of [undefined, '', 'reads', 'all', 'true', 'READ']) expect(on(none), String(none)).toEqual([]);
   expect(on('send')).toEqual(['send']);
   expect(on(' send, read ,later')).toEqual(['read', 'send']);
+  expect(on('event')).toEqual(['event']);
 });
 
 it('refuses malformed writes', () => {

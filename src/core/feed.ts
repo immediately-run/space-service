@@ -41,10 +41,13 @@ export function broadcast(ports: Ports, seq: number, changes: DeltaChange[], opI
   push(ports, deltaFrame(seq, changes, opId));
 }
 
-/** Deliver only after the room transaction returns; retries and refusals have no notice. */
+/**
+ * Deliver only after the room transaction returns; retries and refusals have no notice. A notice
+ * tells of what can be read, so a channel's goes with the `read` switch, whatever was stored.
+ */
 export function publishRoom(ports: Ports, { notice, ...reply }: RoomMutation, channels: ReadonlySet<ChannelPart>): Reply {
   if (notice) {
-    const reads = noticeAudience(ports.store, notice.roomId, channels.has(CHANNEL_PART.event));
+    const reads = noticeAudience(ports.store, notice.roomId, channels.has(CHANNEL_PART.read));
     push(ports, roomFrame(notice), (a) => !!a.rooms && reads(a.uid));
   }
   return reply;

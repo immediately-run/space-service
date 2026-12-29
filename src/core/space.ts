@@ -32,6 +32,7 @@ import {
   parseReadRoots,
   parseReadThread,
   parseRoomCreate,
+  parseRoomEvent,
   parseRoomId,
   parseRoomInfo,
   parseRoomManage,
@@ -150,6 +151,11 @@ export class SpaceCore {
         const q = parseRoomSend(body);
         if (q === ERROR.tooLarge) return fail(ERROR.tooLarge, { limitBytes: MAX_MESSAGE_BYTES });
         return q ? feed.publishRoom(this.ports, rooms.send(store, claims.uid, role, q, this.limits, this.channels, this.clock.now()), this.channels) : fail(ERROR.invalid);
+      }
+      case VERB.roomEvent: {
+        const q = parseRoomEvent(body);
+        if (q === ERROR.tooLarge) return fail(ERROR.tooLarge, { limitBytes: MAX_MESSAGE_BYTES });
+        return q ? feed.publishRoom(this.ports, rooms.event(store, claims.uid, q, this.limits, this.channels, this.clock.now()), this.channels) : fail(ERROR.invalid);
       }
       case VERB.roomRead: {
         const q = parseRoomRead(body);

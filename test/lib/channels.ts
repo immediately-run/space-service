@@ -39,4 +39,4 @@ export const switchOn = (spaceId: string, ...parts: ChannelPart[]): Promise<void
   withCore(spaceId, (core) => {
     core.channels = new Set(parts);
   });
-export const { read: READ, send: SEND } = CHANNEL_PART;
+export const { read: READ, send: SEND, event: EVENT } = CHANNEL_PART;

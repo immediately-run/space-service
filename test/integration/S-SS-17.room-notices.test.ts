@@ -97,8 +97,43 @@ it('S-SS-17: a lost final hint is recovered from the head, independently of root
   expect(await resumed.settle()).toEqual([]);
 });
 
-it('S-SS-17: event switch, archive and protocol negotiation leave comments independent', async () => {
-  const { spaceId, id, owner, w, r, manage, send, decline } = await channel();
+it('S-SS-17: an edit and a reaction point to their thread, once, and only when stored', async () => {
+  const { spaceId, id, owner, w, r2, manage, audience, read } = await channel();
+  expect((await manage(w, { op: 'grant', to: ['user:owner'], right: 'rw' })).status).toBe(200);
+  const audienceRevision = await audience();
+  const post = async (retryKey: string, re?: Mark) => (await api(spaceId, w, 'roomSend', { roomId: id, audienceRevision, retryKey, body: retryKey, ...(re ? { re } : {}) })).body.mark as Mark;
+  const event = (token: string, retryKey: string, target: Mark, what: object) => api(spaceId, token, 'roomEvent', { roomId: id, audienceRevision, retryKey, target, event: what });
+  const root = await post('root');
+  const reply = await post('reply', root);
+  const [reader, denied, legacy] = await Promise.all([hello(spaceId, owner, 0, ROOMS_VERSION), hello(spaceId, r2, 0, ROOMS_VERSION), hello(spaceId, owner, 0)]);
+  await Promise.all([reader, denied, legacy].map((s) => s.settle()));
+  await hibernate(spaceId);
+
+  const edit = { kind: 'edit', expected: reply, body: 'secret edit', originalKey: 'reply' };
+  const like = (present: boolean) => ({ kind: 'reaction', name: 'like', present });
+  const stored = [
+    await event(w, 'e1', reply, edit), // About a reply: the notice names the root, not the target.
+    await event(owner, 'e2', root, like(true)),
+    await event(owner, 'e3', root, like(false)),
+  ];
+  expect(stored.map((s) => s.status)).toEqual([200, 200, 200]);
+  expect(await reader.settle()).toEqual(stored.map((s) => ({ type: FRAME.room, roomId: id, latest: s.body.mark, threadRoot: root })));
+
+  expect((await event(w, 'e1', reply, edit)).body).toEqual(stored[0].body); // A retry.
+  expect((await event(w, 'late', reply, edit)).status).toBe(409); // The revision has been replaced.
+  expect((await event(r2, 'foreign', root, like(true))).status).toBe(403);
+  expect(await reader.settle()).toEqual([]);
+
+  // Erasing the message and its edit is announced once.
+  expect((await api(spaceId, w, 'roomRemove', { roomId: id, mark: reply })).status).toBe(200);
+  const last = (await read(owner, { after: stored[2].body.mark })).body.messages[0].mark;
+  expect(await reader.settle()).toEqual([{ type: FRAME.room, roomId: id, latest: last, threadRoot: root }]);
+  expect((await event(w, 'gone', reply, like(true))).status).toBe(410);
+  for (const quiet of [reader, denied, legacy]) expect(await quiet.settle()).toEqual([]);
+});
+
+it('S-SS-17: a channel notice goes with the read switch; archive and negotiation leave comments independent', async () => {
+  const { spaceId, id, owner, w, r, manage, send, audience, decline } = await channel();
   expect((await api(spaceId, owner, 'put', { path: '/doc', data: 1 })).status).toBe(200);
   for (const rooms of [0, 1.5, '1']) {
     const old = await connect(spaceId);
@@ -108,18 +143,22 @@ it('S-SS-17: event switch, archive and protocol negotiation leave comments indep
     old.close();
   }
   expect((await manage(w, { op: 'grant', to: ['user:r'], right: 'r' })).status).toBe(200);
-  await switchOn(spaceId, CHANNEL_PART.read, CHANNEL_PART.send);
+  const audienceRevision = await audience(); // Not to be had once `read` is off.
+  await switchOn(spaceId, CHANNEL_PART.send, CHANNEL_PART.event);
   const feed = await hello(spaceId, owner, 1, ROOMS_VERSION);
   const reader = await hello(spaceId, r, 1, ROOMS_VERSION);
-  expect(await feed.settle()).toEqual([{ type: FRAME.access, role: 'owner', seq: 1, rooms: ROOMS_VERSION, channels: ['read', 'send'] }]);
+  expect(await feed.settle()).toEqual([{ type: FRAME.access, role: 'owner', seq: 1, rooms: ROOMS_VERSION, channels: ['send', 'event'] }]);
   await reader.settle();
-  const posted = await send(w, 'silent');
+  const posted = await send(w, 'silent', audienceRevision);
   expect(posted.status).toBe(200);
   expect(await feed.settle()).toEqual([]);
+  // Edits switched off keep no message from being live.
+  await switchOn(spaceId, CHANNEL_PART.read, CHANNEL_PART.send);
+  const live = (await send(w, 'live')).body.mark;
+  for (const tab of [feed, reader]) expect(await tab.settle()).toEqual([{ type: FRAME.room, roomId: id, latest: live, threadRoot: live }]);
   expect((await decline(r, true)).status).toBe(200);
   expect(await reader.settle()).toEqual([{ type: FRAME.changed, what: ROOMS_CHANGED }]);
 
-  await switchOn(spaceId, CHANNEL_PART.event);
   expect((await manage(w, { op: 'archive' })).status).toBe(200);
   expect(await feed.settle()).toEqual([{ type: FRAME.changed, what: ROOMS_CHANGED }]);
   expect((await api(spaceId, w, 'roomRemove', { roomId: id, mark: posted.body.mark })).status).toBe(200);

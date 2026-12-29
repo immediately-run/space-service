@@ -96,7 +96,7 @@ export type SpaceKind = (typeof SPACE_KIND)[keyof typeof SPACE_KIND];
 export const ERROR = {
   /** Anything ungranted, uniformly: bad token, no membership, deleted or absent space (P7). */
   forbidden: 'forbidden',
-  /** A `basedOn` did not match the path's current `rev`; nothing was written. */
+  /** A `basedOn` did not match the path's current `rev`; nothing was written. A stale edit's carries `revision`. */
   conflict: 'conflict',
   /** A commit carried more than COMMIT_BOUND changes; nothing was written. */
   boundExceeded: 'boundExceeded',
@@ -164,6 +164,7 @@ export const VERB = {
   roomInfo: 'roomInfo',
   roomSend: 'roomSend',
   roomRead: 'roomRead',
+  roomEvent: 'roomEvent',
   roomRemove: 'roomRemove',
   readRoots: 'readRoots',
   readThread: 'readThread',
@@ -323,6 +324,9 @@ export const KIND = {
   message: 'message',
   /** The service's own: the message `re` names was removed (R-MB-12). */
   removed: 'removed',
+  /** What a member did to the message `target` names, in a channel: only `roomEvent` stores these. */
+  edit: 'edit',
+  reaction: 'reaction',
 } as const;
 export type Kind = (typeof KIND)[keyof typeof KIND];
 
@@ -331,8 +335,20 @@ export const WHO = { members: 'members', writers: 'writers', nobody: 'nobody' } 
 export type Who = (typeof WHO)[keyof typeof WHO];
 export const mayComment = (who: Who, role: Role): boolean => who === WHO.members || (who === WHO.writers && canWrite(role));
 
-/** What a sender supplies. A retry is compared on exactly this (R-MB-5). */
+/** The reactions there are, in the order they are answered in. */
+export const REACTIONS = ['like', 'thanks', 'eyes'] as const;
+export type Reaction = (typeof REACTIONS)[number];
+
+/** What an edit or a reaction does to the message it is about (THREADED_CHAT_SPEC §3, R-TC-5). */
+export type RoomEvent =
+  /** `expected` is the revision it replaces: the mark of the last edit, or of the message itself. */
+  | { kind: typeof KIND.edit; expected: Mark; body: string }
+  /** Says how the sender's reaction is from now on, not that it changes. */
+  | { kind: typeof KIND.reaction; name: Reaction; present: boolean };
+
+/** What a sender supplies. A retry is compared on exactly this, and on the kind (R-MB-5). */
 export interface Content {
+  /** Of an event, what is in `event` instead. */
   body: string;
   /** The places in the document the message is about, in the document app's own grammar. */
   loci: string[];
@@ -340,7 +356,12 @@ export interface Content {
   re: Mark | null;
   /** In a channel, the revision of the audience that the sender was shown (R-TC-1). */
   audience?: number;
+  /** Of an edit or a reaction only. */
+  target?: Mark;
+  event?: RoomEvent;
 }
+
+const sorted = ({ id, position }: Mark): Mark => ({ id, position });
 
 /** One canonical form of a message's content: `write` gives its only text, `read` takes it back. */
 export interface PayloadForm {
@@ -352,7 +373,7 @@ export interface PayloadForm {
  * The canonical forms by number: JSON with sorted keys and no key for what is absent. **A form is
  * never edited once merged**, because a stored message is compared in the form it was stored in; a
  * change is a new number. protocol.test.ts holds the bytes of each. PAYLOAD_FORM is the one new
- * comments get, and CHANNEL_FORM the one for messages in a channel.
+ * comments get, CHANNEL_FORM the one for messages in a channel, and EVENT_FORM those for events.
  */
 export const PAYLOAD_FORMS: Record<number, PayloadForm> = {
   1: {
@@ -376,9 +397,32 @@ export const PAYLOAD_FORMS: Record<number, PayloadForm> = {
       return { audience, body, loci: [], re };
     },
   },
+  4: {
+    write({ audience, target, event }) {
+      const { body, expected } = event as RoomEvent & { kind: 'edit' };
+      return JSON.stringify({ audience, body, expected: sorted(expected), target: sorted(target!) });
+    },
+    read(payload) {
+      const { audience, body, expected, target } = JSON.parse(payload) as { audience: number; body: string; expected: Mark; target: Mark };
+      return { audience, body: '', loci: [], re: null, target, event: { kind: KIND.edit, expected, body } };
+    },
+  },
+  5: {
+    write({ audience, target, event }) {
+      const { name, present } = event as RoomEvent & { kind: 'reaction' };
+      return JSON.stringify({ audience, name, present, target: sorted(target!) });
+    },
+    read(payload) {
+      const { audience, name, present, target } = JSON.parse(payload) as { audience: number; name: Reaction; present: boolean; target: Mark };
+      return { audience, body: '', loci: [], re: null, target, event: { kind: KIND.reaction, name, present } };
+    },
+  },
 };
 export const PAYLOAD_FORM = 1;
 export const CHANNEL_FORM = 3;
+export const EVENT_FORM = { edit: 4, reaction: 5 } as const;
+/** The `body` of an event in the log, for a reader that does not know events. What it says is in `event`. */
+export const EVENT_BODY = { edit: 'Message edited', reaction: 'Reaction changed' } as const;
 
 /** A message as `roomRead` answers it. */
 export interface RoomMessage {
@@ -390,8 +434,11 @@ export interface RoomMessage {
   body: string;
   loci?: string[];
   re?: Mark;
-  /** On a reply in a channel: the first message of its thread. It stays when the reply is removed. */
+  /** On a reply or an event in a channel: the first message of its thread. It stays when that is removed. */
   root?: Mark;
+  /** On an edit or a reaction: the message it is about. It stays when that is removed; `event` does not. */
+  target?: Mark;
+  event?: RoomEvent;
   removed?: true;
   /** Only on the caller's own messages. */
   retryKey?: string;
@@ -404,7 +451,15 @@ export interface ThreadSummary {
   /** Up to three people, whoever replied last first. */
   repliers: string[];
 }
-export type ThreadRoot = RoomMessage & { summary: ThreadSummary };
+
+/** A message of a channel as its edits and reactions have left it. */
+export interface CurrentMessage extends RoomMessage {
+  /** The last edit's mark, and `body` is its text. Without one, the message is as it was sent. */
+  revision?: Mark;
+  /** Those that somebody set, in the order of REACTIONS. `mine`: the caller is one of them. */
+  reactions?: { name: Reaction; count: number; mine?: true }[];
+}
+export type ThreadRoot = CurrentMessage & { summary: ThreadSummary };
 
 /**
  * A document's path: `/`, or `/a/b` with no empty, `.` or `..` part. There is one spelling for each
@@ -413,6 +468,7 @@ export type ThreadRoot = RoomMessage & { summary: ThreadSummary };
 export const isDocumentPath = (x: unknown): x is string => isPath(x) && (x === '/' || (x.startsWith('/') && x.slice(1).split('/').every((p) => p !== '' && p !== '.' && p !== '..')));
 
 const isToken = (x: unknown, max: number): x is string => typeof x === 'string' && x.length > 0 && x.length <= max && !x.includes('\0') && wellFormed(x);
+const isBody = (x: unknown): x is string => typeof x === 'string' && x !== '' && wellFormed(x);
 const isRoomId = (x: unknown): x is string => isToken(x, 64);
 
 function parseMark(x: unknown): Mark | null {
@@ -445,7 +501,7 @@ const onlyFields = (x: Record<string, unknown>, ...fields: string[]): boolean =>
  */
 export function parseRoomSend(body: unknown): RoomSend | typeof ERROR.tooLarge | null {
   if (!isObject(body) || !isToken(body.retryKey, MAX_RETRY_KEY_LENGTH)) return null;
-  if (typeof body.body !== 'string' || body.body === '' || !wellFormed(body.body)) return null;
+  if (!isBody(body.body)) return null;
   const re = body.re === undefined || body.re === null ? null : parseMark(body.re);
   if (body.re !== undefined && body.re !== null && !re) return null;
   if (body.roomId !== undefined) {
@@ -462,6 +518,39 @@ export function parseRoomSend(body: unknown): RoomSend | typeof ERROR.tooLarge |
   const content: Content = { body: body.body, loci, re };
   if (byteLength(PAYLOAD_FORMS[PAYLOAD_FORM].write(content)) > MAX_MESSAGE_BYTES) return ERROR.tooLarge;
   return { subject: body.subject, retryKey: body.retryKey, content };
+}
+
+/** An edit names the retry key of the message it changes, which proves that the same app sent it (R-MB-40). */
+export interface RoomEventSend {
+  roomId: string;
+  retryKey: string;
+  content: Content & { target: Mark; event: RoomEvent };
+  originalKey?: string;
+}
+
+function parseEvent(x: unknown): { event: RoomEvent; originalKey?: string } | null {
+  if (!isObject(x)) return null;
+  if (x.kind === KIND.edit) {
+    const expected = parseMark(x.expected);
+    if (!onlyFields(x, 'kind', 'expected', 'body', 'originalKey') || !expected || !isBody(x.body) || !isToken(x.originalKey, MAX_RETRY_KEY_LENGTH)) return null;
+    return { event: { kind: x.kind, expected, body: x.body }, originalKey: x.originalKey };
+  }
+  const name = REACTIONS.find((n) => n === x.name);
+  if (x.kind !== KIND.reaction || !onlyFields(x, 'kind', 'name', 'present') || !name || typeof x.present !== 'boolean') return null;
+  return { event: { kind: x.kind, name, present: x.present } };
+}
+
+/** A `roomEvent` body: `{ roomId, audienceRevision, retryKey, target, event }`, and no other field. */
+export function parseRoomEvent(body: unknown): RoomEventSend | typeof ERROR.tooLarge | null {
+  if (!isObject(body) || !onlyFields(body, 'roomId', 'audienceRevision', 'retryKey', 'target', 'event')) return null;
+  if (!isRoomId(body.roomId) || !isSeq(body.audienceRevision) || !isToken(body.retryKey, MAX_RETRY_KEY_LENGTH)) return null;
+  const target = parseMark(body.target);
+  const parsed = parseEvent(body.event);
+  if (!target || !parsed) return null;
+  const { event, originalKey } = parsed;
+  const content = { body: '', loci: [], re: null, audience: body.audienceRevision, target, event };
+  if (byteLength(PAYLOAD_FORMS[EVENT_FORM[event.kind]].write(content)) > MAX_MESSAGE_BYTES) return ERROR.tooLarge;
+  return { roomId: body.roomId, retryKey: body.retryKey, content, ...(originalKey === undefined ? {} : { originalKey }) };
 }
 
 /** With a `retryKey`, only the caller's own message sent under exactly that key (R-MB-40). */

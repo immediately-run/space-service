@@ -30,6 +30,7 @@ src/core/         runtime-neutral: the whole service
   rights.ts         what a member may do in a room: the one place that decides it
   rooms.ts          the messages of a room, a document's comments or a channel's: positions, retry keys, reading
   threads.ts        what a channel's root says about its replies
+  events.ts         what edits and reactions make of a channel's message
   channels.ts       channels: making and managing one, its readers, one's own no
   session.ts        any socket: hello and its deadline, token expiry, pings, closes, who gets a frame
   feed.ts           a space's feed on top of it: resume / snapshot, deltas, the revocation push
@@ -96,6 +97,7 @@ It is never the identity provider's ID token.
 | `archivedComments` | `{ after?, limit? }` | `{ rooms: [{ id, subject, messages, head }], more }` | the anchor owner; a co-owner is `forbidden` |
 | `roomCreate` | `{ createKey, name }` | `{ roomId }` | any member |
 | `roomSend`, to a channel | `{ roomId, audienceRevision, retryKey, body, re? }` | `{ roomId, mark, removed? }` | whoever may write there |
+| `roomEvent` | `{ roomId, audienceRevision, retryKey, target, event }` | `{ roomId, mark, removed? }` | whoever may write there; an edit: the message's sender |
 | `readRoots` | `{ roomId, after?, limit? }` | `{ roots, last, more }`, or `{ gone: true, first, last }` | whoever may read the channel |
 | `readThread` | `{ roomId, root, after?, limit? }` | `{ root, messages, last, more }`, or `{ gone: true, first, last }` | whoever may read the channel |
 | `roomManage` | `{ roomId, revision, change }` | `{ revision }` | the channel's creator, the anchor owner |
@@ -124,12 +126,12 @@ Errors are `{ error }` with a status:
 | `error` | Status | Meaning |
 |---|---|---|
 | `forbidden` | 403 | anything ungranted — bad token, no membership, deleted space, absent space — always the identical body |
-| `conflict` | 409 | a `basedOn` was stale and `paths` names them; a `retryKey` or `createKey` was used for something else; or a `revision` was stale. Nothing was written |
+| `conflict` | 409 | a `basedOn` was stale and `paths` names them; a `retryKey` or `createKey` was used for something else; or a `revision` was stale. When an edit's `expected` was, `revision` is the mark to name instead. Nothing was written |
 | `boundExceeded` | 413 | a commit over `COMMIT_BOUND` or `MOVES_BOUND`; nothing was written |
 | `invalid` | 400 | a granted caller sent a malformed request |
 | `notFound` | 404 | a granted caller read a path that holds no file, or commented first on a document that is not there |
 | `notShared` | 409 | the space is Private, and the verb needs a Shared one: `setRole`, a comment, or a channel |
-| `gone` | 410 | a `re`, or the mark to remove, names no message any more; `first` and `last` are the marks there are |
+| `gone` | 410 | a `re`, a `target`, or the mark to remove, names no message any more; `first` and `last` are the marks there are. In a channel also a `re` that is there and can't be answered: a message of the service, or one whose thread's root was removed |
 | `tooLarge` | 413 | one message's content is over `MAX_MESSAGE_BYTES`; `limitBytes` says how much fits |
 | `commentsOff` | 403 | the owner does not let this member comment; `who` is the setting |
 | `quotaExceeded` | 429 | a new message, channel or change is over the limit named by `limit`; `retryAfter` (seconds) when waiting helps |
@@ -215,13 +217,31 @@ document. Its messages are stored, read and removed as comments are, with the sa
   the replies that are not removed, the last of them, and up to three people, the latest first. Removed roots and replies stay in the
   pages. The positions have gaps; only `roomRead` replays a room. `after` is a mark of the same list: a mark that no
   message has is `gone`, and one of another list is `invalid`. Comments have no threads: `forbidden`.
+- **Edits and reactions** (§3, IR-338) are messages of their own, about the message that `target` names. `event` is
+  `{ kind: 'edit', expected, body, originalKey }` or `{ kind: 'reaction', name: 'like' | 'thanks' | 'eyes', present }`.
+  Everything that holds for a message holds for them: the order of the checks, one result for one `retryKey`, the audience,
+  every limit. A target that is not in this channel, was removed or is not an ordinary message is `gone`.
+  - **An edit** is by whoever sent the message. `originalKey` is the `retryKey` it was sent with: the host puts its own
+    prefix in front of an app's key, so an app edits only what it sent itself. A wrong key is `forbidden`. The key is
+    never in an answer to anybody else, and not stored with the edit. `expected` is the mark of the revision it
+    replaces: the last edit, or the message itself. Of two edits of one revision, the second is a `conflict`.
+  - **A reaction** says how the sender's own is from now on. Taking one back is an event like any other, so it is refused when a limit is reached,
+    in an archived channel and without the right to write. The host says so before somebody reacts.
+  - **`readRoots` and `readThread` show the message as it is now**: `body` is the last edit's text and `revision` its mark, and
+    `reactions` is `[{ name, count, mine? }]`. Without edits or reactions, the fields are absent.
+  - **`roomRead` shows the log**: the message as it was sent, and each event with `target`, `root` and `event`. Its `body` is a
+    fixed text for readers that do not know events. The `head` in `roomList` is the log's last mark, an event's too.
+  - **No event is a reply.** None counts in a `summary`, is in a page of a thread, or can be answered or removed by itself.
+  - **Removing a message erases the text of its edits and its reactions with it**, under the one announcement. Their places
+    and retry keys stay, a retry gets its receipt with `removed`, and all of them stop counting for whoever sent them.
 - **An archived channel** is read and cleaned, never written or opened again. Whoever cannot read it is not told of it.
 - **Limits** are in `ROOM_LIMITS` too. Empty and archived channels count. Each explicit named grant
   counts, even one to the anchor owner. Channel creation has its own rate of 30 requests per minute,
   including retries. A person makes ten changes a minute, in
   all channels and with `roomSelf` together. One that only takes a right away, archives or declines is never refused for this, and does not count.
-- **`read`, `send` and `event` are independent switches.** `send` covers whatever adds something: a
-  message, a channel, a change that gives. `event` enables live channel activity notices. With every part off, receipts of stored messages, removals, `roomAdminInfo`,
+- **`read`, `send` and `event` are switched on apart from each other.** `event` is for `roomEvent` alone. `read` also covers the notices of a
+  channel on the feed. `send` covers whatever adds something: a
+  message, a channel, a change that gives. With all off, receipts of stored messages, removals, `roomAdminInfo`,
   `roomSelf` and taking rights away still work. Comments have no switch.
 - **`archivedComments` is no part of this**: it lists the comments that a move put away, so that the
   anchor owner can find and remove them. Show it to a person, never to an app.
@@ -301,8 +321,9 @@ are signed by a real signer with a key made for the run.
 | S-SS-13 | `S-SS-13.channels.test.ts` | A new channel is its creator's and the anchor owner's; everybody else sees a name and gets the `forbidden` of a channel there is none of. One key makes one channel, also at once and after a rename. A change is for all it names or nobody. A restriction and a person's own no outlive leaving and coming back; a grant does not. Only what gives is limited or switched off. |
 | S-SS-14 | `S-SS-14.channel-sends.test.ts` | A message for the readers there were is not stored for more until it is sent again with the new audience; one stored before gets its receipt. One key is one message across comments and channels. At a limit, or switched off, everything but new messages goes on. The anchor owner finds and removes archived comments. |
 | S-SS-15 | `S-SS-15.channel-boundaries.test.ts` | Permanent purpose marks block channel access after a join. Invalid identities, wire bytes, extra fields and cross-form receipts fail. Creation has its own rate. Readers see both revisions. |
-| S-SS-16 | `S-SS-16.threads.test.ts` | Two threads run through one another, page one by one, and leave the raw log whole. Only a message of the channel that is still there is answered. What roots say is what the log says, after removals, retries, a failure halfway and a restart. In a full channel both reads use their indexes. A page stays within its bytes. |
-| S-SS-17 | `S-SS-17.room-notices.test.ts` | Only negotiated, current readers get room pointers. A room access loss invalidates just the affected sockets, including after Cloudflare eviction. A missed last hint is recoverable from the head and the room's own mark; reconnect replays files only. Legacy files and comments still work. |
+| S-SS-16 | `S-SS-16.threads.test.ts` | Two threads run through one another, page one by one, and leave the raw log whole. Only a message of the channel that is still there is answered. What roots say is what the log says, after removals, retries, a failure halfway and a restart. After an older version removed a reply, the others can still be removed. In a full channel both reads use their indexes. A page stays within its bytes. |
+| S-SS-17 | `S-SS-17.room-notices.test.ts` | Only negotiated, current readers get room pointers, for messages, edits, reactions and removals alike, while `read` is on. A room access loss invalidates just the affected sockets, including after Cloudflare eviction. A missed last hint is recoverable from the head and the room's own mark; reconnect replays files only. Legacy files and comments still work. |
+| S-SS-18 | `S-SS-18.events.test.ts` | Of two edits of one revision one is stored. Only the sender edits, with the key of that very message. A reaction is as its last event says. A retry with any other field is a `conflict`. An event adds no reply and counts toward every limit. Removing a message during an edit, in a channel with one place left or none, or in an archived one, leaves no text in any table, gives back what was counted, and is announced once. What the pages show is what the log says, after races, a failure halfway and a restart. |
 
 Unit tests: `protocol.test.ts` and `session.test.ts` (which sockets a frame reaches; both hosts), `client.test.ts` (the client's comment and channel calls and what it passes on from an error), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
 echo, room-hint coalescing, the 30 s fallback, access-generation invalidation and legacy/downgrade handling),
@@ -418,8 +439,9 @@ rediscovered.
   has no place for a `re`. A retry that adds one is a `conflict`.
 - **After `0007`, do not go back to an older version of the service.** A trigger refuses its channel messages, because they
   are in no thread and no page of threads would show them. But it can still remove a reply, and then the root keeps
-  counting that reply. To take channels back, keep this version and switch them off (`CHANNELS`). Files and
-  comments go on.
+  counting that reply. The replies that are left can still be removed. To take channels back, keep this version and switch them off (`CHANNELS`). Files and
+  comments go on. The same holds for `0008_events.sql`: an older version cannot read an edit or a reaction. If it removes a message,
+  a trigger erases that message's events too, but nobody is given back what those counted.
 - **`roomSelf` answers for a channel the caller has no grant to.** Refusing would tell somebody who
   declined that their grant has ended.
 - **The staging route needs a DNS record.** `[env.staging]` uses a zone route, as Baton does, so

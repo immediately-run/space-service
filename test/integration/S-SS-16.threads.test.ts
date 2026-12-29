@@ -191,6 +191,36 @@ it('S-SS-16: the last replier removed, the one before is the last, however much 
   expect(await summaryOf(a)).toMatchObject({ replies: 4, last: { mark: w1 }, repliers: uids('w', 'co', 'r2') });
 });
 
+it('S-SS-16: after an older version removed a reply, every other reply can still be removed', async () => {
+  const t = await threads();
+  const { spaceId, id, owner, w, r, r2, said, remove, thread, summaryOf } = t;
+  const a = await said(w, 'a');
+  /** What the version before `0007` does to a reply: it knows nothing of the counts for threads. */
+  const removeAsBefore = (mark: Mark) =>
+    withCore(spaceId, (core) => core.store.exec('UPDATE room_messages SET payload = NULL, removed = 1 WHERE room_id = ? AND position = ?', id, mark.position).toArray());
+
+  // One had two replies, and the older version removed the first.
+  const first = await said(r, 'first', a);
+  const second = await said(r, 'second', a);
+  await removeAsBefore(first);
+  // The other had one, which the older version removed, and answered again.
+  await removeAsBefore(await said(r2, 'only', a));
+  const again = await said(r2, 'again', a);
+  expect(await summaryOf(a)).toMatchObject({ last: { mark: again }, repliers: uids('r2', 'r') });
+
+  // The sender's own removal, and the owner's.
+  expect((await remove(r, second)).status).toBe(200);
+  expect(await summaryOf(a)).toMatchObject({ last: { mark: again }, repliers: uids('r2') });
+  expect((await remove(owner, again)).status).toBe(200);
+  expect(await summaryOf(a)).toMatchObject({ last: null, repliers: [] });
+  expect((await thread(owner, a)).body.messages.map((m: RoomMessage) => m.body)).toEqual(['', '', '', '']);
+
+  // They are counted from none again.
+  const later = await said(r, 'later', a);
+  expect(await summaryOf(a)).toMatchObject({ last: { mark: later }, repliers: uids('r') });
+  expect((await remove(r, later)).status).toBe(200);
+});
+
 it('S-SS-16: a mark that no message has is gone, and one of another list is refused', async () => {
   const t = await threads();
   const { spaceId, owner, w, r, x, id, said, roots, thread, manage, remove } = t;
@@ -236,17 +266,12 @@ it('S-SS-16: a mark that no message has is gone, and one of another list is refu
   expect((await roots(r)).text).toBe(FORBIDDEN);
 });
 
-it('S-SS-16: a row of the service that points into a thread is no message of it', async () => {
+it('S-SS-16: an event that points into a thread is no message of it', async () => {
   const t = await threads();
-  const { spaceId, id, owner, w, r, say, said, thread, summaryOf } = t;
+  const { spaceId, id, owner, w, r, say, said, thread, summaryOf, audienceRevision } = t;
   const a = await said(w, 'a');
   const reply = await said(r, 'reply', a);
-  // No verb writes such a row yet. Events will (IR-338), and the schema allows it already.
-  const event: Mark = { position: 3, id: 'event' };
-  await withCore(spaceId, (core) => {
-    core.store.exec("INSERT INTO room_messages (room_id, position, id, sender, ts, kind, form, payload, thread_root) VALUES (?, ?, ?, 'user:w', 1, ?, 1, ?, ?)", id, event.position, event.id, KIND.removed, JSON.stringify({ body: 'event' }), a.position).toArray();
-    core.store.exec('UPDATE rooms SET head = ? WHERE id = ?', event.position, id).toArray();
-  });
+  const event = (await api(spaceId, w, 'roomEvent', { roomId: id, audienceRevision, retryKey: 'like', target: a, event: { kind: 'reaction', name: 'like', present: true } })).body.mark as Mark;
   const after = await said(w, 'after', a);
   expect(after.position).toBe(event.position + 1);
   expect((await say(r, 'no', event)).body.error).toBe('gone');

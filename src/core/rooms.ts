@@ -3,10 +3,12 @@
 // with a name and readers of its own (channels.ts). The service gives each message the next
 // position in its room, answers a retry with the first receipt, and tells a reader when what they
 // had read is no longer there. A message can be removed; its place stays. In a channel a message is
-// also in a thread (threads.ts), which has no order of its own.
+// also in a thread (threads.ts), which has no order of its own. An edit or a reaction there is stored
+// as a message too, about another one (events.ts).
 //
 // Rooms are apart from files: nothing here changes a file or takes a `seq`.
 // The caller's membership was read from the space's tables in this same turn (space.ts).
+import { current, erase, happened, lastEdit } from './events';
 import * as files from './files';
 import * as members from './members';
 import type { Store } from './ports';
@@ -14,6 +16,8 @@ import {
   CHANNEL_FORM,
   CHANNEL_PART,
   ERROR,
+  EVENT_BODY,
+  EVENT_FORM,
   FORBIDDEN,
   KIND,
   PAYLOAD_FORM,
@@ -29,11 +33,13 @@ import {
   type ArchivedComments,
   type ChannelPart,
   type Content,
+  type CurrentMessage,
   type Kind,
   type Mark,
   type Move,
   type Reply,
   type Role,
+  type RoomEventSend,
   type RoomInfoQuery,
   type RoomLimits,
   type RoomMessage,
@@ -79,11 +85,17 @@ interface MessageRow {
   root_id: string | null;
   /** On a root, its replies that are not removed. */
   replies: number;
+  /** The position and the id of the message that an edit or a reaction is about; null on all others. */
+  target_position: number | null;
+  target_id: string | null;
+  /** The position of an edited message's last edit. */
+  revision: number | null;
 }
 
 const ROOM = 'SELECT id, subject, is_comments, audience, head, archived, messages, created_by FROM rooms';
-const MESSAGE = `SELECT room_id, position, id, sender, ts, retry_key, kind, form, payload, removed, thread_root, replies,
-  (SELECT id FROM room_messages r WHERE r.room_id = m.room_id AND r.position = m.thread_root) AS root_id FROM room_messages m`;
+const MESSAGE = `SELECT room_id, position, id, sender, ts, retry_key, kind, form, payload, removed, thread_root, replies, target_position, revision,
+  (SELECT id FROM room_messages r WHERE r.room_id = m.room_id AND r.position = m.thread_root) AS root_id,
+  (SELECT id FROM room_messages t WHERE t.room_id = m.room_id AND t.position = m.target_position) AS target_id FROM room_messages m`;
 
 /** The live comment room of a document, or null. */
 function commentRoom(store: Store, subject: string): RoomRow | null {
@@ -130,12 +142,12 @@ export function ends(store: Store, roomId: string): { first?: Mark; last?: Mark 
 type Thread = number | 'own' | null;
 
 /** Store a message at the room's next position. */
-function append(store: Store, roomId: string, m: { sender: string; ts: number; retryKey: string | null; kind: Kind; form: number; content: Content; thread: Thread }): Mark {
+function append(store: Store, roomId: string, m: { sender: string; ts: number; retryKey: string | null; kind: Kind; form: number; content: Content; thread: Thread; target?: number }): Mark {
   const position = store.exec<{ head: number }>('SELECT head FROM rooms WHERE id = ?', roomId).one().head + 1;
   const mark: Mark = { position, id: crypto.randomUUID() };
   store
     .exec(
-      'INSERT INTO room_messages (room_id, position, id, sender, ts, retry_key, kind, form, payload, thread_root) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO room_messages (room_id, position, id, sender, ts, retry_key, kind, form, payload, thread_root, target_position) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       roomId,
       position,
       mark.id,
@@ -146,9 +158,10 @@ function append(store: Store, roomId: string, m: { sender: string; ts: number; r
       m.form,
       PAYLOAD_FORMS[m.form].write(m.content),
       m.thread === 'own' ? position : m.thread,
+      m.target ?? null,
     )
     .toArray();
-  if (typeof m.thread === 'number') replied(store, roomId, m.thread, m.sender, position);
+  if (m.kind === KIND.message && typeof m.thread === 'number') replied(store, roomId, m.thread, m.sender, position);
   store.exec('UPDATE rooms SET head = ? WHERE id = ?', position, roomId).toArray();
   return mark;
 }
@@ -209,14 +222,15 @@ function overLimit(store: Store, uid: string, room: RoomRow | null, bytes: numbe
   return null;
 }
 
-/** Keep the counts for one message stored (`by` 1) or removed (`by` -1), in its transaction. */
-function count(store: Store, roomId: string, sender: string, bytes: number, by: 1 | -1): void {
-  store.exec('UPDATE room_space SET messages = messages + ?, bytes = bytes + ?', by, by * bytes).toArray();
-  store.exec('UPDATE room_senders SET messages = messages + ?, bytes = bytes + ?, total = total + ? WHERE sender = ?', by, by * bytes, by === 1 ? 1 : 0, sender).toArray();
+/** Keep the counts for a sender's messages that were stored (`n` above 0) or removed, in their transaction. */
+function count(store: Store, roomId: string, sender: string, bytes: number, n: number): void {
+  const by = n < 0 ? -bytes : bytes;
+  store.exec('UPDATE room_space SET messages = messages + ?, bytes = bytes + ?', n, by).toArray();
+  store.exec('UPDATE room_senders SET messages = messages + ?, bytes = bytes + ?, total = total + ? WHERE sender = ?', n, by, Math.max(n, 0), sender).toArray();
   // Not an upsert: SQLite checks the constraint on the row to insert, which would hold -1.
-  if (by === 1) store.exec('INSERT OR IGNORE INTO room_sender_messages (room_id, sender, messages) VALUES (?, ?, 0)', roomId, sender).toArray();
-  store.exec('UPDATE room_sender_messages SET messages = messages + ? WHERE room_id = ? AND sender = ?', by, roomId, sender).toArray();
-  store.exec('UPDATE rooms SET messages = messages + ? WHERE id = ?', by, roomId).toArray();
+  if (n > 0) store.exec('INSERT OR IGNORE INTO room_sender_messages (room_id, sender, messages) VALUES (?, ?, 0)', roomId, sender).toArray();
+  store.exec('UPDATE room_sender_messages SET messages = messages + ? WHERE room_id = ? AND sender = ?', n, roomId, sender).toArray();
+  store.exec('UPDATE rooms SET messages = messages + ? WHERE id = ?', n, roomId).toArray();
 }
 
 // ── Sending ─────────────────────────────────────────────────────────────────────────────────
@@ -261,24 +275,46 @@ function threadOf(store: Store, roomId: string, re: Mark): Mark | null {
 }
 
 /**
- * A channel. The right to write comes before the audience: every member can learn a channel's id,
- * and somebody who cannot read it must not see from the answers when its readers change.
+ * A channel to write to. The right to write comes before the audience: every member can learn a
+ * channel's id, and somebody who cannot read it must not see from the answers when its readers change.
  */
-function toChannel(store: Store, uid: string, roomId: string, { audience, re }: Content, on: ReadonlySet<ChannelPart>): Destination | Reply {
+function writableChannel(store: Store, uid: string, roomId: string, { audience }: Content, part: ChannelPart, on: ReadonlySet<ChannelPart>): RoomRow | Reply {
   const room = roomById(store, roomId);
   // A document's comments are not written by their room's id: that would pass by who may comment.
   if (!room || room.is_comments || rightOf(store, room, uid) !== RIGHT.write) return FORBIDDEN;
-  if (!on.has(CHANNEL_PART.send)) return SWITCHED_OFF;
-  if (audience !== room.audience) return fail(ERROR.audienceChanged);
-  const thread = re ? threadOf(store, room.id, re) : 'own';
+  if (!on.has(part)) return SWITCHED_OFF;
+  return audience === room.audience ? room : fail(ERROR.audienceChanged);
+}
+
+function toChannel(store: Store, uid: string, roomId: string, content: Content, on: ReadonlySet<ChannelPart>): Destination | Reply {
+  const room = writableChannel(store, uid, roomId, content, CHANNEL_PART.send, on);
+  if ('status' in room) return room;
+  const thread = content.re ? threadOf(store, room.id, content.re) : 'own';
   return thread === null ? fail(ERROR.gone, { ...ends(store, room.id) }) : { room, thread, open: () => room.id };
 }
 
-/** Whether a retry sends what is stored, in the form it is stored in: one from before threads has no place for `re`. */
-function isSame(stored: string | null, form: number, content: Content): boolean {
-  const { write, read } = PAYLOAD_FORMS[form];
-  return stored !== null && write(content) === stored && (read(stored).re === null) === (content.re === null);
+/**
+ * The answer to a retry key that was used before, or null. `isHere` says whether the message is where
+ * the retry sends it, `isSame` whether it is the same one.
+ */
+function retried(store: Store, uid: string, retryKey: string, isHere: (room: RoomRow) => boolean, isSame: (m: MessageRow) => boolean): Reply | null {
+  const before = store.exec<MessageRow>(`${MESSAGE} WHERE sender = ? AND retry_key = ?`, uid, retryKey).toArray()[0];
+  if (!before) return null;
+  const room = readableRoom(store, before.room_id, uid);
+  if (!room) return FORBIDDEN;
+  // Nothing is compared with a removed message: a conflict would invite posting it again.
+  return isHere(room) && (before.removed || isSame(before)) ? receipt(before) : fail(ERROR.conflict);
 }
+
+/** Whether a retry sends what is stored, in the form it is stored in: one from before threads has no place for `re`. */
+function isStored({ kind, form, payload }: MessageRow, sent: Kind, content: Content): boolean {
+  if (kind !== sent || payload === null) return false;
+  const { write, read } = PAYLOAD_FORMS[form];
+  return write(content) === payload && (read(payload).re === null) === (content.re === null);
+}
+
+/** Internal result: only the Reply body belongs on the HTTP wire. */
+export type RoomMutation = Reply & { notice?: RoomNotice };
 
 /**
  * Store one message, once. The order of the checks is part of the contract: a send that was stored
@@ -287,24 +323,15 @@ function isSame(stored: string | null, form: number, content: Content): boolean 
  * Only two things come before: the rate, because retries are what it has to bound, and the right
  * to read the room the message is in.
  */
-/** Internal result: only the Reply body belongs on the HTTP wire. */
-export type RoomMutation = Reply & { notice?: RoomNotice };
-
 export function send(store: Store, uid: string, role: Role, q: RoomSend, limits: RoomLimits, on: ReadonlySet<ChannelPart>, now: number): RoomMutation {
   return store.transaction(() => {
     const wait = overRate(store, uid, 'senderRate', limits, now);
     if (wait) return wait;
 
-    const before = store.exec<MessageRow>(`${MESSAGE} WHERE sender = ? AND retry_key = ?`, uid, q.retryKey).toArray()[0];
-    if (before) {
-      const room = readableRoom(store, before.room_id, uid);
-      if (!room) return FORBIDDEN;
-      // A document may have been renamed since, so any path is the same place. A channel is not.
-      const here = 'roomId' in q ? room.is_comments === 0 && q.roomId === room.id : room.is_comments === 1;
-      // Nothing is compared with a removed message: a conflict would invite posting it again.
-      const same = here && (before.removed || isSame(before.payload, before.form, q.content));
-      return same ? receipt(before) : fail(ERROR.conflict);
-    }
+    // A document may have been renamed since, so any path is the same place. A channel is not.
+    const isHere = (room: RoomRow) => ('roomId' in q ? room.is_comments === 0 && q.roomId === room.id : room.is_comments === 1);
+    const before = retried(store, uid, q.retryKey, isHere, (m) => isStored(m, KIND.message, q.content));
+    if (before) return before;
 
     const to = 'roomId' in q ? toChannel(store, uid, q.roomId, q.content, on) : toDocument(store, uid, role, q.subject, q.content.re);
     if ('status' in to) return to;
@@ -322,9 +349,48 @@ export function send(store: Store, uid: string, role: Role, q: RoomSend, limits:
 }
 
 /**
+ * Store one edit or reaction, once. It is a message of the channel like any other: the same checks in
+ * the same order, the same limits, a place and a receipt of its own. Only then comes the message that
+ * it is about, which must be an ordinary one that is still there.
+ */
+export function event(store: Store, uid: string, q: RoomEventSend, limits: RoomLimits, on: ReadonlySet<ChannelPart>, now: number): RoomMutation {
+  return store.transaction(() => {
+    const wait = overRate(store, uid, 'senderRate', limits, now);
+    if (wait) return wait;
+
+    const { target: mark, event } = q.content;
+    const isOriginal = (m: MessageRow | null) => event.kind !== KIND.edit || (m !== null && m.sender === uid && m.retry_key === q.originalKey);
+    const before = retried(store, uid, q.retryKey, (room) => room.id === q.roomId, (m) => isStored(m, event.kind, q.content) && isOriginal(messageAt(store, m.room_id, mark)));
+    if (before) return before;
+
+    const room = writableChannel(store, uid, q.roomId, q.content, CHANNEL_PART.event, on);
+    if ('status' in room) return room;
+    const target = messageAt(store, room.id, mark);
+    if (!target || target.removed || target.kind !== KIND.message) return fail(ERROR.gone, { ...ends(store, room.id) });
+    if (event.kind === KIND.edit) {
+      // The key is the app's proof that it sent the message itself; the service sees only the person.
+      if (!isOriginal(target)) return FORBIDDEN;
+      const revision = lastEdit(store, room.id, target.revision)?.mark ?? markOf(target);
+      if (event.expected.position !== revision.position || event.expected.id !== revision.id) return fail(ERROR.conflict, { revision });
+    }
+
+    const form = EVENT_FORM[event.kind];
+    const bytes = byteLength(PAYLOAD_FORMS[form].write(q.content));
+    const limit = overLimit(store, uid, room, bytes, limits);
+    if (limit) return fail(ERROR.quotaExceeded, { limit });
+
+    const stored = append(store, room.id, { sender: uid, ts: now, retryKey: q.retryKey, kind: event.kind, form, content: q.content, thread: target.thread_root, target: target.position });
+    happened(store, room.id, target.position, uid, event, stored.position);
+    count(store, room.id, uid, bytes, 1);
+    return { ...ok({ roomId: room.id, mark: stored }), notice: { roomId: room.id, latest: stored, threadRoot: rootMark(target) } };
+  });
+}
+
+/**
  * Erase a message's content and say so to the room (R-MB-12). The place, the sender, the time and
- * the retry key stay, so positions keep no gap and a late retry still finds its receipt. Works
- * whatever the limits, the setting or the room's state.
+ * the retry key stay, so positions keep no gap and a late retry still finds its receipt. Its edits and
+ * reactions are erased in the same way, under the one announcement. Works whatever the limits, the
+ * setting or the room's state.
  */
 export function remove(store: Store, uid: string, q: RoomRemoval, now: number): RoomMutation {
   return store.transaction(() => {
@@ -339,6 +405,7 @@ export function remove(store: Store, uid: string, q: RoomRemoval, now: number): 
     if (!allowed) return FORBIDDEN;
     if (m.payload === null) return ok();
 
+    if (!room.is_comments) for (const { sender, messages, bytes } of erase(store, room.id, m.position)) count(store, room.id, sender, bytes, -messages);
     store.exec('UPDATE room_messages SET payload = NULL, removed = 1 WHERE room_id = ? AND position = ?', room.id, m.position).toArray();
     count(store, room.id, m.sender, byteLength(m.payload), -1);
     if (m.thread_root !== null && m.thread_root !== m.position) unreplied(store, room.id, m.thread_root, m.sender);
@@ -420,14 +487,19 @@ function shown(m: MessageRow, uid: string): RoomMessage {
     sender: m.sender,
     ts: m.ts,
     kind: m.kind,
-    body: c?.body ?? '',
+    body: c?.event ? EVENT_BODY[c.event.kind] : (c?.body ?? ''),
     ...(c?.loci.length ? { loci: c.loci } : {}),
     ...(c?.re ? { re: markOf(c.re) } : {}),
-    ...(m.root_id !== m.id && m.root_id !== null ? { root: rootMark(m) } : {}),
+    ...(m.root_id !== null && m.root_id !== m.id ? { root: rootMark(m) } : {}),
+    ...(m.target_id !== null ? { target: { position: m.target_position!, id: m.target_id } } : {}),
+    ...(c?.event ? { event: c.event } : {}),
     ...(m.removed ? { removed: true as const } : {}),
     ...(m.sender === uid && m.retry_key !== null ? { retryKey: m.retry_key } : {}),
   };
 }
+
+/** The same, as its edits and reactions have left it. The log itself, `read`, always answers what was sent. */
+const shownNow = (store: Store, m: MessageRow, uid: string): CurrentMessage => ({ ...shown(m, uid), ...(m.removed ? {} : current(store, m.room_id, m, uid)) });
 
 const gone = (store: Store, roomId: string): Reply => ok({ gone: true, ...ends(store, roomId) });
 
@@ -470,7 +542,7 @@ export function read(store: Store, uid: string, q: RoomReadQuery, on: ReadonlySe
 //
 // Both answers leave gaps in the positions: only `read` goes through a room one by one.
 
-const rootRow = (store: Store, m: MessageRow, uid: string): ThreadRoot => ({ ...shown(m, uid), summary: summary(store, m.room_id, m) });
+const rootRow = (store: Store, m: MessageRow, uid: string): ThreadRoot => ({ ...shownNow(store, m, uid), summary: summary(store, m.room_id, m) });
 
 export const ROOTS = `${MESSAGE} WHERE room_id = ? AND thread_root = position AND position > ? ORDER BY position LIMIT ?`;
 export const REPLIES = `${MESSAGE} WHERE room_id = ? AND thread_root = ? AND kind = '${KIND.message}' AND position > ? ORDER BY position LIMIT ?`;
@@ -505,11 +577,11 @@ export function readThread(store: Store, uid: string, q: ThreadQuery, on: Readon
   const root = messageAt(store, room.id, q.root);
   const after = q.after ? messageAt(store, room.id, q.after) : root;
   if (!root || !after) return gone(store, room.id);
-  // The service's own rows may point into a thread; they are in no page of it.
+  // Edits and reactions point into a thread too; they are in no page of it.
   if (root.thread_root !== root.position || after.thread_root !== root.position || after.kind !== KIND.message) return fail(ERROR.invalid);
 
   const shownRoot = rootRow(store, root, uid);
   const rows = store.exec<MessageRow>(REPLIES, room.id, root.position, after.position, q.limit + 1).toArray();
-  const { page, more } = fit(rows, q.limit, (row) => shown(row, uid), shownRoot);
+  const { page, more } = fit(rows, q.limit, (row) => shownNow(store, row, uid), shownRoot);
   return ok({ root: shownRoot, messages: page, last: page.at(-1)?.mark ?? null, more });
 }
