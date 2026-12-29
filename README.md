@@ -254,7 +254,7 @@ document. Its messages are stored, read and removed as comments are, with the sa
 ← snapshot { seq, docs: [{ path, data, rev }], more? }    with no sinceSeq, or one the log no longer reaches
 ← delta { seq, changes: [{ path, op, rev }], opId? }      one per committed changeset, in order
 ← room { roomId, latest, threadRoot? }         a committed change to a room, to current readers only
-← changed { what: 'rooms' }                     opaque invalidation to sockets that lost live room access
+← changed { what: 'rooms' }                     opaque invalidation to sockets of who lost the right to read a room
 ← access { role, seq }   then close 4409        the socket's uid changed role: reconnect and resume
 ← revoked                then close 4410        the uid lost access, or the space was deleted
 ← forbidden              then close 4403        the hello was refused, for any reason
@@ -270,7 +270,7 @@ document. Its messages are stored, read and removed as comments are, with the sa
 - **Room hints are opt-in.** `hello { rooms: 1 }` negotiates the room version and `access` lists the
   enabled channel parts. Notices carry full room marks, not content or file `seq`, and never replay.
   `changed { what: 'rooms' }` leaves files connected and tells the holder to drop its cached room
-  authorization and check it again. The reference client's `roomRefresh` coalesces room IDs as hints,
+  authorization and check it again. Archiving a channel takes no right away, so it sends none. The reference client's `roomRefresh` coalesces room IDs as hints,
   and runs on admission and every 30 s even without one. Call `refreshRooms()` on focus or resume.
   Refresh watched heads, read from each room's last handled mark, and discard results from an old
   `roomAccessGeneration`. A hint is never proof of access or a read cursor.

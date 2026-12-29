@@ -113,11 +113,17 @@ function readableRoom(store: Store, roomId: string, uid: string): RoomRow | null
   return room && rightOf(store, room, uid) ? room : null;
 }
 
-/** Live-room recipients, checked from the database in the turn that sends the notice. */
-export function noticeAudience(store: Store, roomId: string, includeChannels = true): (uid: string) => boolean {
+/** Whether a uid may read this room, archived or not, by the database in the turn that asks. */
+export function readersOf(store: Store, roomId: string): (uid: string) => boolean {
+  const room = roomById(store, roomId);
+  return (uid) => room !== null && members.roleOf(store, uid) !== null && rightOf(store, room, uid) !== null;
+}
+
+/** Who gets the notices of a live room: its readers, and of a channel only while reading is on. */
+export function noticeAudience(store: Store, roomId: string, includeChannels: boolean): (uid: string) => boolean {
   const room = roomById(store, roomId);
   if (!room || room.archived || (!room.is_comments && !includeChannels)) return () => false;
-  return (uid) => members.roleOf(store, uid) !== null && rightOf(store, room, uid) !== null;
+  return readersOf(store, roomId);
 }
 
 const markOf = (m: { position: number; id: string }): Mark => ({ position: m.position, id: m.id });

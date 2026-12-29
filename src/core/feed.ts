@@ -6,7 +6,7 @@ import type { Claims } from './auth';
 import { deltasSince, head, snapshotPages, type StoredDoc } from './files';
 import type { Ports, Socket } from './ports';
 import { CHANNEL_PART, CLOSE, REVOKED_FRAME, ROOMS_CHANGED_FRAME, accessFrame, deltaFrame, roomFrame, snapshotFrame, type ChannelPart, type DeltaChange, type HelloFrame, type Reply, type Role } from './protocol';
-import { noticeAudience, type RoomMutation } from './rooms';
+import { noticeAudience, readersOf, type RoomMutation } from './rooms';
 import { admitted, close, end, endAll, push, reschedule, send } from './session';
 
 /**
@@ -53,15 +53,15 @@ export function publishRoom(ports: Ports, { notice, ...reply }: RoomMutation, ch
   return reply;
 }
 
-/** An opaque invalidation to members who lost live access, without ending their file session. */
+/** An opaque invalidation to members who lost the right to read, without ending their file session. */
 export function trackRoomAccess(ports: Ports, roomId: string, commit: () => Reply): Reply {
-  const before = noticeAudience(ports.store, roomId);
+  const before = readersOf(ports.store, roomId);
   const readers = new Set<string>();
   for (const a of admitted(ports)) if (a.rooms && !readers.has(a.uid) && before(a.uid)) readers.add(a.uid);
 
   const result = commit();
   if (readers.size && result.status === 200) {
-    const after = noticeAudience(ports.store, roomId);
+    const after = readersOf(ports.store, roomId);
     for (const uid of readers) if (after(uid)) readers.delete(uid);
     if (readers.size) push(ports, ROOMS_CHANGED_FRAME, (a) => !!a.rooms && readers.has(a.uid));
   }

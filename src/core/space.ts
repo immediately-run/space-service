@@ -197,7 +197,7 @@ export class SpaceCore {
         if (!q) return fail(ERROR.invalid);
         const commit = () => channels.manage(store, claims.uid, q, this.limits, this.channels, this.clock.now());
         const { op } = q.change;
-        return op === 'withdraw' || op === 'restrict' || op === 'archive' ? feed.trackRoomAccess(this.ports, q.roomId, commit) : commit();
+        return op === 'withdraw' || op === 'restrict' ? feed.trackRoomAccess(this.ports, q.roomId, commit) : commit();
       }
       case VERB.roomSelf: {
         const q = parseRoomSelf(body);

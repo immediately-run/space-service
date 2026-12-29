@@ -187,7 +187,7 @@ it.each(['contact', 'proposal'])('S-SS-17: a space marked %s has no channel noti
 });
 
 it('S-SS-17: a channel notice goes with the read switch; archive and negotiation leave comments independent', async () => {
-  const { spaceId, id, owner, w, r, manage, send, audience, decline } = await channel();
+  const { spaceId, id, owner, w, r, co, manage, send, audience, decline } = await channel();
   expect((await api(spaceId, owner, 'put', { path: '/doc', data: 1 })).status).toBe(200);
   for (const rooms of [0, 1.5, '1']) {
     const old = await connect(spaceId);
@@ -213,8 +213,15 @@ it('S-SS-17: a channel notice goes with the read switch; archive and negotiation
   expect((await decline(r, true)).status).toBe(200);
   expect(await reader.settle()).toEqual([{ type: FRAME.changed, what: ROOMS_CHANGED }]);
 
+  // Archiving ends the notices and takes no right away. Losing that right later is still told.
+  expect((await manage(w, { op: 'grant', to: ['user:co'], right: 'r' })).status).toBe(200);
+  const later = await hello(spaceId, co, 1, ROOMS_VERSION);
+  await later.settle();
   expect((await manage(w, { op: 'archive' })).status).toBe(200);
-  expect(await feed.settle()).toEqual([{ type: FRAME.changed, what: ROOMS_CHANGED }]);
+  for (const tab of [feed, later]) expect(await tab.settle()).toEqual([]);
+  expect((await manage(w, { op: 'withdraw', from: ['user:co'] })).status).toBe(200);
+  expect(await later.settle()).toEqual([{ type: FRAME.changed, what: ROOMS_CHANGED }]);
+  later.close();
   expect((await api(spaceId, w, 'roomRemove', { roomId: id, mark: posted.body.mark })).status).toBe(200);
   expect(await feed.settle()).toEqual([]);
   await switchOn(spaceId);
