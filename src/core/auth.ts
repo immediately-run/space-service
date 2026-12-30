@@ -4,7 +4,8 @@
 //
 // An answer other than yes is decided before anything looks for the space, so it is the same for
 // every id (P7). A check that can't be made is `unavailable`, never yes.
-import { type Budget, FORBIDDEN as WRONG, type KeyRing, type KeySource, keyRing, type Liveness, pinnedKeys, type Refusal, unavailable, userVerifier } from '@immediately-run/edge-auth';
+import { type Budget, FORBIDDEN as WRONG, type KeyRing, type KeySource, keyRing, type Liveness, pinnedKeys, type Refusal, unavailable, type UserToken, type UserVerifier, userVerifier } from '@immediately-run/edge-auth';
+import type { Proof, Proved } from './call';
 import type { ObjectPorts } from './ports';
 import { ERROR, FORBIDDEN, fail, type Reply } from './protocol';
 
@@ -18,13 +19,11 @@ export interface Caller {
 }
 
 /** What the service keeps of a verified token. */
-export interface Claims extends Caller {
+export interface Claims extends Caller, Proof {
   tenant: string;
-  /** Set for a CI token, which works once: `carryOut` uses it up under this name. */
-  useId: string | null;
 }
 
-export type Checked = { ok: true; claims: Claims } | Refusal;
+export type Checked = Proved<Claims>;
 export type CheckToken = (token: unknown, budget?: Budget) => Promise<Checked>;
 
 /** Whose signatures a host trusts, and whom it can ask about a session or the CI allowlist. */
@@ -34,26 +33,36 @@ export interface Trust {
   identity: Liveness | null;
 }
 
+type Checker = Pick<ObjectPorts, 'config' | 'trust' | 'clock' | 'tenant'>;
+
+/** The verifier of users' tokens, or null if the service isn't configured to have one. */
+export function users(p: Checker): UserVerifier | null {
+  const { TOKEN_ISSUER: issuer, TOKEN_AUDIENCE: audience } = p.config;
+  if (!issuer || !audience) return null;
+  // The library refuses, by a throw, an audience that no user's token may have.
+  return userVerifier({ issuer, audience: audience as 'space-service', keys: p.trust.keys, identity: p.trust.identity, now: () => p.clock.now(), tenants: p.tenant === null ? [] : [p.tenant] });
+}
+
+/** A CI token works once, so it has a name to be used up under. */
+export const claimsOf = ({ uid, tenant, expiresAt, useId }: UserToken): Claims => ({ uid, tenant, exp: expiresAt, uses: useId === null ? [] : [{ useId, expiresAt }] });
+
 /**
  * The service's one check of a user's token. `tenant`, and for a user object `uid`, are those in the
  * object's own name: a token of anybody else is refused like any wrong one.
  */
-export function tokenCheck(p: Pick<ObjectPorts, 'config' | 'trust' | 'clock' | 'tenant'> & { uid?: string }): CheckToken {
-  const { TOKEN_ISSUER: issuer, TOKEN_AUDIENCE: audience } = p.config;
-  if (!issuer || !audience) return () => Promise.resolve(unavailable());
-  // The library refuses, by a throw, an audience that no user's token may have.
-  const verifier = userVerifier({ issuer, audience: audience as 'space-service', keys: p.trust.keys, identity: p.trust.identity, now: () => p.clock.now(), tenants: p.tenant === null ? [] : [p.tenant] });
+export function tokenCheck(p: Checker & { uid?: string }): CheckToken {
+  const verifier = users(p);
+  if (!verifier) return () => Promise.resolve(unavailable());
   return async (token, budget) => {
     const checked = await verifier.verify(token, budget);
     if (!checked.ok) return checked;
-    const { uid, tenant, expiresAt, useId } = checked.token;
-    if (p.uid !== undefined && p.uid !== uid) return WRONG;
-    return { ok: true, claims: { uid, tenant, exp: expiresAt, useId } };
+    if (p.uid !== undefined && p.uid !== checked.token.uid) return WRONG;
+    return { ok: true, claims: claimsOf(checked.token) };
   };
 }
 
-/** Whether a verified token still holds at `now`: the core's own check, on its own clock. */
-export const live = (caller: Caller, now: number): boolean => Number.isFinite(caller.exp) && caller.exp > now;
+/** Whether verified tokens still hold at `now`: the core's own check, on its own clock. */
+export const live = ({ exp }: { exp: number }, now: number): boolean => Number.isFinite(exp) && exp > now;
 
 export const AUTH_REQUIRED: Reply = fail(ERROR.authRequired);
 

@@ -105,7 +105,10 @@ export const ERROR = {
   forbidden: 'forbidden',
   /** The token is missing, expired or signed with a key the service doesn't know: get a new one. */
   authRequired: 'auth-required',
-  /** A `basedOn` did not match the path's current `rev`; nothing was written. */
+  /**
+   * A `basedOn` did not match the path's current `rev`; nothing was written. To another service: the
+   * space is in no state that allows the verb. Its fields are those of `MoveConflict`.
+   */
   conflict: 'conflict',
   /** A commit carried more than COMMIT_BOUND changes; nothing was written. */
   boundExceeded: 'boundExceeded',
@@ -190,6 +193,48 @@ export const isVerb = (x: string): x is Verb => Object.hasOwn(VERB, x);
 /** GET /v1/spaces/{spaceId}/feed with `Upgrade: websocket`. */
 export const FEED_SEGMENT = 'feed';
 export const SPACE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+// ── Service verbs: POST /v1/service/spaces/{spaceId}/{act} or /v1/service/users/{uid}/{act}, called by
+// another service with a token of its own (IDENTITY_SPEC §5.2) ───────────────────────────────
+
+/** The verbs on a space. */
+const SPACE_ACT = {
+  // The importer's, for a space that moves here from another store (§5.5.3).
+  import: 'import',
+  activate: 'activate',
+  confirmMoved: 'confirmMoved',
+  abort: 'abort',
+  export: 'export',
+  setLatch: 'setLatch',
+  roleOf: 'roleOf',
+} as const;
+/** Those on a user's object, which is never absent. */
+const USER_ACT = {
+  create: 'create',
+  setCounters: 'setCounters',
+} as const;
+export const ACT = { ...SPACE_ACT, ...USER_ACT } as const;
+export type SpaceAct = keyof typeof SPACE_ACT;
+export type UserAct = keyof typeof USER_ACT;
+export type Act = SpaceAct | UserAct;
+export const isSpaceAct = (x: string): x is SpaceAct => Object.hasOwn(SPACE_ACT, x);
+export const isUserAct = (x: string): x is UserAct => Object.hasOwn(USER_ACT, x);
+
+/** What a space can be. An `aborting` one is on its way to being none. */
+export type SpaceState = 'importing' | 'aborting' | 'active' | 'tombstoned';
+
+/** Why a service verb can't be carried out. */
+export interface MoveConflict {
+  /** The space's state; absent if there is no space. */
+  state?: SpaceState;
+  /** The space holds another try at the move, or was made here. */
+  anotherTry?: true;
+  /** The try was aborted, or its keys have been handed over. */
+  finished?: true;
+  /** Files whose blobs aren't reserved for this try, or weren't stored whole. */
+  paths?: string[];
+}
+export const conflict = (why: MoveConflict): Reply => fail(ERROR.conflict, { ...why });
 
 export const OP = { put: 'put', delete: 'delete' } as const;
 export type Op = (typeof OP)[keyof typeof OP];
@@ -313,6 +358,65 @@ export function parseCreate(body: unknown): CreateSpace | null {
   if (!isObject(body) || !onlyFields(body, 'kind', 'opId') || !isKind(body.kind)) return null;
   const opId = opIdOf(body);
   return opId ? { kind: body.kind, opId } : null;
+}
+
+/** A blob as a file's record names it. */
+export interface BlobRef {
+  key: string;
+  sha256: string;
+  size: number;
+}
+
+/** The blob that a record names: null for a record without one, `unknown` for one that isn't of this service. */
+export function blobOf(data: unknown): BlobRef | 'unknown' | null {
+  const ref = isObject(data) ? data.blobRef : undefined;
+  if (ref === undefined || ref === null) return null;
+  return isObject(ref) && typeof ref.key === 'string' && typeof ref.sha256 === 'string' && isSeq(ref.size) ? { key: ref.key, sha256: ref.sha256, size: ref.size } : 'unknown';
+}
+
+/** What of a space one call of `import` brings. The first call of a try brings `space`. */
+export interface Import {
+  import: string;
+  space?: { owner: string; kind: SpaceKind; deleted: boolean };
+  members: { uid: string; role: Role }[];
+  files: { path: string; data: string; rev: number; blob: BlobRef | 'unknown' | null }[];
+}
+
+const isImportId = (x: unknown): x is string => isToken(x, 128);
+
+export function parseImport(sent: unknown): Import | null {
+  if (!isObject(sent) || !onlyFields(sent, 'import', 'space', 'members', 'files') || !isImportId(sent.import)) return null;
+  const { space, members = [], files = [] } = sent;
+  if (space !== undefined && !(isObject(space) && onlyFields(space, 'owner', 'kind', 'deleted') && isUid(space.owner) && isKind(space.kind) && typeof space.deleted === 'boolean')) return null;
+  if (!Array.isArray(members) || !Array.isArray(files) || files.length > COMMIT_BOUND) return null;
+  if (!members.every((m) => isObject(m) && onlyFields(m, 'uid', 'role') && isUid(m.uid) && isRole(m.role))) return null;
+  const out: Import = { import: sent.import, ...(space ? { space: space as unknown as Import['space'] } : {}), members: members as Import['members'], files: [] };
+  for (const f of files as unknown[]) {
+    if (!isObject(f) || !onlyFields(f, 'path', 'data', 'rev') || !isSeq(f.rev) || f.rev === 0) return null;
+    const change = parseChange(f, OP.put);
+    if (change?.op !== OP.put) return null;
+    out.files.push({ path: change.path, data: change.data, rev: f.rev, blob: blobOf(f.data) });
+  }
+  return out;
+}
+
+/** What `activate`, `confirmMoved` and `abort` are sent: which try they mean. */
+export function parseTry(sent: unknown): { import: string } | null {
+  return isObject(sent) && onlyFields(sent, 'import') && isImportId(sent.import) ? { import: sent.import } : null;
+}
+
+/** What `export` is sent: the path after which the page of files begins. */
+export function parseExport(sent: unknown): { after: string } | null {
+  if (!isObject(sent) || !onlyFields(sent, 'after')) return null;
+  const { after = '' } = sent;
+  return after === '' || isPath(after) ? { after } : null;
+}
+
+/** The spaces that a user created on the store they move from. */
+export function parseCounters(sent: unknown): { spaceId: string; createdAt: number }[] | null {
+  if (!isObject(sent) || !onlyFields(sent, 'spaces') || !Array.isArray(sent.spaces)) return null;
+  const good = sent.spaces.every((s) => isObject(s) && onlyFields(s, 'spaceId', 'createdAt') && typeof s.spaceId === 'string' && SPACE_ID.test(s.spaceId) && isSeq(s.createdAt));
+  return good ? (sent.spaces as { spaceId: string; createdAt: number }[]) : null;
 }
 
 export function parseSetRole(body: unknown): { uid: string; role: Role } | null {

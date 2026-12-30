@@ -5,10 +5,10 @@
 // synchronous core call one turn.
 //
 // Any Worker on the account can call every entry point here. A verb and a hello bring the caller's
-// token, which the core checks; a creation also brings a MAC.
+// token, which the core checks, and another service's call that service's; a creation also brings a MAC.
 import type { SealedCall } from '@immediately-run/edge-auth';
 import { DurableObject } from 'cloudflare:workers';
-import { bearer, notRouted, readBody, respond, route } from '../core/http';
+import { bearer, notRouted, readBody, respond, route, serviceTokens } from '../core/http';
 import { partsOf } from '../core/names';
 import type { Attachment, Socket } from '../core/ports';
 import { FORBIDDEN, HEARTBEAT_FRAME, PING_FRAME, type Reply, type SpaceKind } from '../core/protocol';
@@ -38,7 +38,7 @@ export class Space extends DurableObject<Env> {
     // Heartbeats are answered by the runtime, so a ping never wakes a hibernating object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(PING_FRAME, HEARTBEAT_FRAME));
     const store = durableStore(ctx.storage);
-    const tenant = partsOf(ctx.id.name)?.tenant ?? null;
+    const { tenant, id } = partsOf(ctx.id.name) ?? { tenant: null, id: null };
     this.core = new SpaceCore({
       store,
       clock: systemClock,
@@ -57,20 +57,28 @@ export class Space extends DurableObject<Env> {
       config: env,
       trust: isolateTrust(env),
       tenant,
+      id,
       usedTokens: usedTokens(env, tenant),
       turn: async (fn) => fn(),
+      reservations: null,
+      erase: () => {
+        // The alarm goes with it.
+        this.alarmAt = undefined;
+        ctx.waitUntil(ctx.storage.deleteAll());
+      },
     });
   }
 
   async fetch(req: Request): Promise<Response> {
     const r = route(req.method, req.url);
-    if (!r || 'create' in r) return notRouted();
+    if (!r || !('spaceId' in r)) return notRouted();
     if ('feed' in r) {
       const pair = new WebSocketPair();
       this.ctx.acceptWebSocket(pair[1]);
       this.core.opened(wrap(pair[1]));
       return new Response(null, { status: 101, webSocket: pair[0] });
     }
+    if ('act' in r) return respond(await this.core.serve({ act: r.act, ...serviceTokens(req), body: await readBody(req) }));
     return respond(await this.core.call(r.verb, bearer(req), await readBody(req)));
   }
 

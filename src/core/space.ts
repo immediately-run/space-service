@@ -16,10 +16,12 @@ import { migrate } from './db';
 import * as feed from './feed';
 import * as files from './files';
 import * as members from './members';
+import { LATER, Moves } from './move';
 import type { Clock, Ports, Socket } from './ports';
 import { isAnchor } from './rights';
 import * as rooms from './rooms';
 import {
+  ACT,
   ERROR,
   FORBIDDEN,
   MAX_MESSAGE_BYTES,
@@ -29,9 +31,11 @@ import {
   VERB,
   canWrite,
   channelParts,
+  conflict,
   fail,
   ok,
   parseCommit,
+  parseExport,
   parseRead,
   parseRoomCreate,
   parseRoomId,
@@ -55,6 +59,7 @@ import {
   type SpaceKind,
   type Verb,
 } from './protocol';
+import { serviceCheck, type ServiceCall, type ServiceCheck, type ServiceClaims } from './service';
 import * as session from './session';
 
 /** Thrown to undo a trial. */
@@ -69,8 +74,10 @@ export class SpaceCore {
   channels: ReadonlySet<ChannelPart>;
   private readonly ports: Ports;
   private readonly check: CheckToken;
+  private readonly service: ServiceCheck;
   /** Whether there is a space here, a deleted one included. */
-  private exists: boolean;
+  private readonly here: { exists: boolean };
+  private readonly moves: Moves;
 
   constructor(ports: Omit<Ports, 'clock'> & { clock: Clock }) {
     this.clock = ports.clock;
@@ -78,8 +85,10 @@ export class SpaceCore {
     const core = this;
     this.ports = { ...ports, clock: { now: () => core.clock.now() } };
     this.check = tokenCheck(this.ports);
-    this.exists = !ports.store.empty();
-    if (this.exists) migrate(ports.store);
+    this.service = serviceCheck(this.ports);
+    this.here = { exists: !ports.store.empty() };
+    this.moves = new Moves(this.ports, this.here);
+    if (this.here.exists) migrate(ports.store);
   }
 
   get store() {
@@ -88,7 +97,7 @@ export class SpaceCore {
 
   /** The caller's role as the space's own tables have it now; null too where there is no space. */
   private roleOf(caller: Caller): Role | null {
-    return this.exists ? members.roleOf(this.ports.store, caller.uid) : null;
+    return this.here.exists ? members.roleOf(this.ports.store, caller.uid) : null;
   }
 
   // ── Creation ────────────────────────────────────────────────────────────────────────────
@@ -106,13 +115,13 @@ export class SpaceCore {
       const { claims } = checked;
       if (!live(claims, this.clock.now())) return AUTH_REQUIRED;
       const { store } = this.ports;
-      const space = this.exists ? members.spaceRow(store) : null;
-      if (space) return space.owner === claims.uid ? ok() : FORBIDDEN;
+      const space = this.here.exists ? members.spaceRow(store) : null;
+      if (space) return space.owner === claims.uid && space.import_id === null ? ok() : FORBIDDEN;
       store.transaction(() => {
         migrate(store);
         members.create(store, claims.uid, kind);
       });
-      this.exists = true;
+      this.here.exists = true;
       return ok();
     });
   }
@@ -123,8 +132,7 @@ export class SpaceCore {
   call(verb: Verb, token: unknown, body: unknown): Promise<Reply> {
     return carryOut(
       this.ports,
-      this.check,
-      token,
+      (budget) => this.check(token, budget),
       (claims) => this.trial(verb, claims, body).body.error !== ERROR.forbidden,
       (checked) => (checked.ok ? this.request(verb, checked.claims, body) : refusal(checked)),
     );
@@ -185,6 +193,7 @@ export class SpaceCore {
         const grant = verb === VERB.setRole ? parseSetRole(body) : null;
         const removal = verb === VERB.unshare ? parseUnshare(body) : null;
         if (!grant && !removal) return fail(ERROR.invalid);
+        if (members.spaceRow(store)!.frozen) return LATER;
         const effect = grant ? members.setRole(store, grant.uid, grant.role) : members.unshare(store, removal!.uid);
         if (effect === 'anchor') return fail(ERROR.invalid);
         if (effect === 'private') return fail(ERROR.notShared);
@@ -195,13 +204,12 @@ export class SpaceCore {
       case VERB.convertSpaceToShared: {
         // The anchor owner only; a co-owner is refused like anyone else.
         if (!isAnchor(store, claims.uid)) return FORBIDDEN;
-        // Whoever is connected took the space for Private. Only the owner can be, and their
-        // clients connect again and read the kind anew.
-        if (members.convertToShared(store)) feed.authorityChanged(ports, claims.uid, role);
+        this.convert(ports);
         return ok({ seq: files.head(store) });
       }
       case VERB.softDelete: {
         if (role !== ROLE.owner) return FORBIDDEN;
+        if (members.spaceRow(store)!.frozen) return LATER;
         const seq = files.head(store);
         members.softDelete(store);
         feed.revokeAll(ports);
@@ -267,6 +275,14 @@ export class SpaceCore {
     }
   }
 
+  /**
+   * Make the space Shared. Whoever is connected took it for Private. Only the owner can be, and their
+   * clients connect again and read the kind anew.
+   */
+  private convert(ports: Ports): void {
+    if (members.convertToShared(ports.store)) feed.authorityChanged(ports, members.spaceRow(ports.store)!.owner, ROLE.owner);
+  }
+
   private write(ports: Ports, set: Changeset, single: boolean): Reply {
     const { store } = ports;
     let unmoved: Move[] | undefined;
@@ -279,6 +295,63 @@ export class SpaceCore {
     if ('conflict' in result) return fail(ERROR.conflict, { paths: result.conflict });
     if (result.changes.length) feed.broadcast(ports, result.seq, result.changes, set.opId);
     return ok(single ? { seq: result.seq, rev: result.seq } : { seq: result.seq, ...(unmoved ? { unmoved } : {}) });
+  }
+
+  // ── Other services' verbs ───────────────────────────────────────────────────────────────
+
+  /** One verb of another service, from its tokens to the answer. A move goes on after its first turn. */
+  async serve(call: ServiceCall): Promise<Reply> {
+    const next = await carryOut(
+      this.ports,
+      (budget) => this.service.call(this.ports.id, call, budget),
+      (claims) => this.admits(claims),
+      (checked) => (checked.ok ? this.carryOutFor(checked.claims) : refusal(checked)),
+    );
+    return typeof next === 'function' ? next() : next;
+  }
+
+  private admits({ act, user, sent }: ServiceClaims): boolean {
+    if (act === ACT.roleOf) return this.roleOf(user!) !== null;
+    return this.here.exists || ((act === ACT.import || act === ACT.abort) && this.moves.mayBegin(act, sent));
+  }
+
+  private carryOutFor(claims: ServiceClaims): Reply | (() => Promise<Reply>) {
+    const { act, user, sent } = claims;
+    if (!this.admits(claims)) return FORBIDDEN;
+    const { store } = this.ports;
+    switch (act) {
+      case ACT.import:
+      case ACT.activate:
+      case ACT.abort:
+        return this.moves.begin(act, sent);
+      case ACT.confirmMoved:
+        return this.moves.confirm(sent);
+      case ACT.export: {
+        const q = parseExport(sent);
+        if (!q) return fail(ERROR.invalid);
+        const space = members.spaceRow(store)!;
+        const page = files.pageAfter(store, q.after);
+        return ok({
+          state: members.stateOf(space),
+          space: { owner: space.owner, kind: space.kind, deleted: space.deleted === 1 },
+          seq: space.seq,
+          members: members.list(store),
+          files: page.map((f) => ({ ...f, data: JSON.parse(f.data) as unknown })),
+          more: page.length > 0 && files.pageAfter(store, page[page.length - 1].path).length > 0,
+        });
+      }
+      case ACT.setLatch: {
+        const state = members.stateOf(members.spaceRow(store)!);
+        if (state !== 'importing' && state !== 'active') return conflict({ state });
+        this.convert(this.ports);
+        return ok();
+      }
+      case ACT.roleOf:
+        return ok({ role: this.roleOf(user!) });
+      default:
+        // A verb on a user's object, which no token for a space can carry.
+        return FORBIDDEN;
+    }
   }
 
   // ── The feed ────────────────────────────────────────────────────────────────────────────

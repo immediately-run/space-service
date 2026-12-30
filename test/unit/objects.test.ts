@@ -5,10 +5,11 @@ import { sealCall, macKey, type SealedCall } from '@immediately-run/edge-auth';
 import { expect, it } from 'vitest';
 import { now, skip, traces } from '#host';
 import { CALL, seal } from '../../src/cloudflare/calls';
-import { SPACES_PATH, verbPath } from '../../src/core/http';
+import { servicePath, SPACES_PATH, USER_TOKEN_HEADER, verbPath } from '../../src/core/http';
 import { objectName, TENANT } from '../../src/core/names';
 import { CLOSE, helloFrame, type Reply } from '../../src/core/protocol';
 import { api, connect, hello, mint, mintCi, newSpace, newSpaceId, tick } from '../lib/harness';
+import { manifest, OWNER, serviceToken } from '../lib/services';
 
 const space = (id: string) => env.SPACE.get(env.SPACE.idFromName(objectName(TENANT, id)));
 const user = (uid: string) => env.USER.get(env.USER.idFromName(objectName(TENANT, uid)));
@@ -62,6 +63,26 @@ it('a space is made only with proof that this service minted its id', async () =
   expect(await traces(id)).toEqual([]);
   expect(await (space(id).create(good) as Promise<Reply>)).toMatchObject({ status: 200 });
   expect((await api(id, owner, 'members')).body.members).toEqual([{ uid: 'user:owner', role: 'owner' }]);
+});
+
+it('an object checks another service’s call itself: the token, the owner’s word, and that both are about it', async () => {
+  const { spaceId } = await newSpace();
+  const other = newSpaceId();
+  const nameless = { space: env.SPACE.get(env.SPACE.newUniqueId()), user: env.USER.get(env.USER.newUniqueId()) };
+  const abort = { import: 'x' };
+  const importer = async (stub: { fetch(r: Request): Promise<Response> }, act: 'abort' | 'setCounters', on: string, body: unknown) => said(stub.fetch(request(servicePath(on, act), await serviceToken('importer', act, on), body)));
+  // Without the owner's word, and with it on an object that has another name or none.
+  expect(await importer(space(spaceId), 'abort', spaceId, { sent: abort })).toBe('{"error":"forbidden"}');
+  for (const stub of [space(other), nameless.space]) expect(await importer(stub, 'abort', spaceId, { sent: abort, manifest: await manifest('abort', spaceId, abort) })).toBe('{"error":"forbidden"}');
+  const spaces = { spaces: [{ spaceId, createdAt: 1 }] };
+  for (const stub of [user('user:x'), nameless.user]) expect(await importer(stub, 'setCounters', OWNER, { sent: spaces, manifest: await manifest('setCounters', OWNER, spaces) })).toBe('{"error":"forbidden"}');
+  // Nor does one kind of object take the other's verbs, or a user's token instead of a service's.
+  expect((await space(spaceId).fetch(request(servicePath(OWNER, 'setCounters'), await serviceToken('importer', 'setCounters', OWNER)))).status).toBe(404);
+  expect((await user(OWNER).fetch(request(servicePath(spaceId, 'setLatch'), await serviceToken('backend', 'setLatch', spaceId)))).status).toBe(404);
+  const owner = await mint(OWNER);
+  expect(await said(space(spaceId).fetch(request(servicePath(spaceId, 'roleOf'), owner, {}, { [USER_TOKEN_HEADER]: owner })))).toMatch(/forbidden|auth-required/);
+  expect((await space(spaceId).fetch(request(servicePath(spaceId, 'setLatch'), await serviceToken('backend', 'setLatch', spaceId)))).status).toBe(200);
+  for (const stub of [space(other), nameless.space, nameless.user, user('user:x')]) expect(await tables(stub)).toEqual([]);
 });
 
 it('nothing else of an object can be called or read', async () => {

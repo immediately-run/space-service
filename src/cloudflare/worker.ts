@@ -8,8 +8,9 @@
 // The feed is the one exception to "checks first": a browser cannot put a header on a WebSocket, so
 // the token arrives in the socket's first frame (§5.5.3 `hello`), at the object.
 import { refusal, tokenCheck, type CheckToken } from '../core/auth';
-import { bearer, notRouted, respond, route } from '../core/http';
+import { bearer, notRouted, respond, route, serviceTokens } from '../core/http';
 import { objectName, TENANT } from '../core/names';
+import { serviceCheck, type ServiceCheck } from '../core/service';
 import { systemClock } from './clock';
 import { isolateTrust } from './trust';
 
@@ -18,7 +19,9 @@ export { UsedTokens } from './usedTokens';
 export { User } from './user';
 
 let check: CheckToken | undefined;
-const checkToken = (env: Env): CheckToken => (check ??= tokenCheck({ config: env, trust: isolateTrust(env), clock: systemClock, tenant: TENANT }));
+const checking = (env: Env) => ({ config: env, trust: isolateTrust(env), clock: systemClock, tenant: TENANT });
+const checkToken = (env: Env): CheckToken => (check ??= tokenCheck(checking(env)));
+let service: ServiceCheck | undefined;
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
@@ -29,9 +32,16 @@ export default {
       if (req.headers.get('upgrade')?.toLowerCase() !== 'websocket') return notRouted();
       return space(TENANT, r.spaceId).fetch(req);
     }
+    const user = (tenant: string, uid: string) => env.USER.get(env.USER.idFromName(objectName(tenant, uid)));
+    if ('act' in r) {
+      const id = 'uid' in r ? r.uid : r.spaceId;
+      const checked = await (service ??= serviceCheck(checking(env))).tokens(id, { act: r.act, ...serviceTokens(req) });
+      if (!checked.ok) return respond(refusal(checked));
+      return ('uid' in r ? user(TENANT, id) : space(TENANT, id)).fetch(req);
+    }
     const checked = await checkToken(env)(bearer(req));
     if (!checked.ok) return respond(refusal(checked));
     const { tenant, uid } = checked.claims;
-    return 'create' in r ? env.USER.get(env.USER.idFromName(objectName(tenant, uid))).fetch(req) : space(tenant, r.spaceId).fetch(req);
+    return 'create' in r ? user(tenant, uid).fetch(req) : space(tenant, r.spaceId).fetch(req);
   },
 } satisfies ExportedHandler<Env>;

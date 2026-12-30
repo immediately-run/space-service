@@ -16,7 +16,7 @@ it('a minted token verifies against the matching public key, and fails against a
   const mint = await minter(SIGNING_PEM, { now: () => now });
   const token = await mint('drill:1');
 
-  const claims = { uid: 'drill:1', tenant: 'public', useId: null, exp: (Math.floor(now / 1000) + DRILL_TOKEN_TTL_SECONDS) * 1000 };
+  const claims = { uid: 'drill:1', tenant: 'public', uses: [], exp: (Math.floor(now / 1000) + DRILL_TOKEN_TTL_SECONDS) * 1000 };
   expect(await check(token, now)).toEqual({ ok: true, claims });
 
   const other = await exportSPKI((await generateKeyPair('ES256')).publicKey);

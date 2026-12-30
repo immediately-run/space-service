@@ -3,7 +3,7 @@
 // these tables in the turn that acts on it. Each mutation is one transaction, its check of the
 // kind included — there is no trigger outside the database and no second store to disagree.
 import type { Store } from './ports';
-import { ROLE, SPACE_KIND, type Role, type SpaceKind, type SpacePurpose } from './protocol';
+import { ROLE, SPACE_KIND, type Role, type SpaceKind, type SpacePurpose, type SpaceState } from './protocol';
 import { joined, leaving } from './rights';
 
 export interface SpaceRow {
@@ -12,20 +12,27 @@ export interface SpaceRow {
   kind: SpaceKind;
   purpose: SpacePurpose;
   seq: number;
+  state: 'importing' | 'aborting' | 'active';
+  /** The try at the move that brought the space here. */
+  import_id: string | null;
+  /** Set until the old copy of a moved space is closed: who is in it can't change yet. */
+  frozen: number;
 }
 
 /** The space's row, or null before `create`. */
 export function spaceRow(store: Store): SpaceRow | null {
-  return store.exec<SpaceRow>('SELECT owner, deleted, kind, purpose, seq FROM space').toArray()[0] ?? null;
+  return store.exec<SpaceRow>('SELECT owner, deleted, kind, purpose, seq, state, import_id, frozen FROM space').toArray()[0] ?? null;
 }
 
+export const stateOf = (space: SpaceRow): SpaceState => (space.state === 'active' && space.deleted ? 'tombstoned' : space.state);
+
 /**
- * The role `uid` holds right now, or null: no space, a tombstoned space and no membership are
- * one answer (P7).
+ * The role `uid` holds right now, or null: no space, one that isn't active and no membership are one
+ * answer (P7).
  */
 export function roleOf(store: Store, uid: string): Role | null {
   const space = spaceRow(store);
-  if (!space || space.deleted) return null;
+  if (!space || stateOf(space) !== 'active') return null;
   return store.exec<{ role: Role }>('SELECT role FROM members WHERE uid = ?', uid).toArray()[0]?.role ?? null;
 }
 

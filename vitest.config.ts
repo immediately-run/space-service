@@ -10,7 +10,7 @@ import { defineConfig, type Plugin } from 'vitest/config';
 import { cloudflareTest } from '@cloudflare/vitest-plugin';
 import { build } from 'esbuild';
 import { exportJWK, exportPKCS8, exportSPKI, generateKeyPair } from 'jose';
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -74,7 +74,16 @@ const textModules: Plugin = {
 
 const host = (name: string) => ({ '#host': resolve(import.meta.dirname, `test/hosts/${name}.ts`) });
 
-const [users, drill, service, identity] = await Promise.all([newKey(), newKey(), newKey(), newKey()]);
+/** An owner's Ed25519 key, and its line as `ssh-keygen` writes it. */
+function newOwner() {
+  const jwk = generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' });
+  const wire = (b: Uint8Array) => Buffer.concat([Buffer.from([0, 0, 0, b.length]), b]);
+  const blob = Buffer.concat([wire(Buffer.from('ssh-ed25519')), wire(Buffer.from(jwk.x!, 'base64url'))]);
+  return { jwk, line: `ssh-ed25519 ${blob.toString('base64')} test` };
+}
+
+const [users, drill, service, identity, backend, api, importer, backup] = await Promise.all(Array.from({ length: 8 }, newKey));
+const owner = newOwner();
 const fakeIdentity = { users: [users.publicJwk], own: identity.privateJwk, caller: service.publicJwk };
 const bindings = {
   TOKEN_ISSUER: 'https://immediately.run/_identity',
@@ -83,6 +92,11 @@ const bindings = {
   CHANNELS: 'read,send',
   SERVICE_SIGNING_KEY: JSON.stringify(service.privateJwk),
   IDENTITY_SERVICE_KEYS: JSON.stringify([identity.publicJwk]),
+  ENVIRONMENT: 'test',
+  CALLER_KEYS: { backend: [backend.publicJwk], api: [api.publicJwk], importer: [importer.publicJwk], backup: [backup.publicJwk] },
+  OWNER_KEYS: [owner.line],
+  TEST_CALLERS: JSON.stringify({ backend: backend.privateJwk, api: api.privateJwk, importer: importer.privateJwk, backup: backup.privateJwk }),
+  TEST_OWNER_JWK: JSON.stringify(owner.jwk),
   TEST_SIGNING_JWK: JSON.stringify(users.privateJwk),
   TEST_DRILL_JWK: JSON.stringify(drill.privateJwk),
 };

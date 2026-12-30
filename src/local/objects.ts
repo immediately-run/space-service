@@ -1,6 +1,6 @@
 // objects.ts — the Node host's stand-in for Durable Objects: one live object for each name, with its
 // database, for as long as somebody uses it.
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { isEmpty } from '../core/db';
@@ -39,6 +39,11 @@ export class LazyStore implements Store {
     this.opened?.db.close();
     this.opened = null;
   }
+  /** Closing it first leaves no log beside the file that a new one could read. */
+  erase(): void {
+    this.close();
+    if (this.path !== MEMORY) rmSync(this.path, { force: true });
+  }
 }
 
 interface Live<O> {
@@ -52,7 +57,7 @@ export class Objects<O> {
   private readonly live = new Map<string, Live<O>>();
   constructor(
     private readonly path: (name: string) => string,
-    private readonly make: (name: string, store: Store) => O,
+    private readonly make: (name: string, store: LazyStore) => O,
     private readonly dropped: (object: O) => void = () => undefined,
   ) {}
 

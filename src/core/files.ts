@@ -14,6 +14,9 @@ export type CommitResult =
 /** The last committed changeset's seq; 0 before the first. */
 export const head = (store: Store): number => store.exec<{ seq: number }>('SELECT seq FROM space').one().seq;
 
+/** Move the space's seq on to `to`, unless it is further already. */
+export const setHead = (store: Store, to: number): void => void store.exec('UPDATE space SET seq = ? WHERE seq < ?', to, to).toArray();
+
 /** A path's current rev; 0 when it holds no file. */
 function revOf(store: Store, path: string): number {
   return store.exec<{ rev: number }>('SELECT rev FROM files WHERE path = ?', path).toArray()[0]?.rev ?? 0;
@@ -65,6 +68,9 @@ export function exists(store: Store, path: string): boolean {
   return store.exec('SELECT 1 AS x FROM files WHERE path = ? OR (path > ? AND path < ?) LIMIT 1', path, from, to).toArray().length > 0;
 }
 
+/** One page of files in the order of their paths, after `after`. */
+export const pageAfter = (store: Store, after: string): StoredDoc[] => store.exec<StoredDoc>('SELECT path, data, rev FROM files WHERE path > ? ORDER BY path LIMIT 64', after).toArray();
+
 /**
  * The open range of the paths below `path`. `0` is the character after `/`, so `/a/b` covers
  * `/a/b/c` and not `/a/bc`.
@@ -106,7 +112,7 @@ export function* snapshotPages(store: Store): Generator<StoredDoc[]> {
   let bytes = 0;
   let after = '';
   for (;;) {
-    const rows = store.exec<StoredDoc>('SELECT path, data, rev FROM files WHERE path > ? ORDER BY path LIMIT 64', after).toArray();
+    const rows = pageAfter(store, after);
     if (!rows.length) break;
     for (const doc of rows) {
       const size = byteLength(doc.data);

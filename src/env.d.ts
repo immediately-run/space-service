@@ -17,6 +17,8 @@ declare global {
     interface Env extends globalThis.Env {
       TEST_SIGNING_JWK: string;
       TEST_DRILL_JWK: string;
+      TEST_CALLERS: string;
+      TEST_OWNER_JWK: string;
     }
   }
 }

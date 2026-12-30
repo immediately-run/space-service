@@ -81,6 +81,12 @@ export interface Config {
    * this is the drill's key, trusted on staging only.
    */
   TOKEN_PUBLIC_KEY_PEM?: string;
+  /** The public keys of the services that may call this one, as JWKs. Absent, none may. */
+  CALLER_KEYS?: Record<string, object[]>;
+  /** The owners' OpenSSH public key lines. They sign what the importer may do. */
+  OWNER_KEYS?: string[];
+  /** What a document that an owner signs must name: `staging` or `production`. */
+  ENVIRONMENT?: string;
   /** The parts of channels that are on, `read` and `send`, with a comma between. Absent, none is. */
   CHANNELS?: string;
 }
@@ -91,8 +97,9 @@ export interface ObjectPorts {
   clock: Clock;
   config: Config;
   trust: Trust;
-  /** The tenant in the object's own name, or null for an object without one. */
+  /** The tenant and the id in the object's own name, or null for an object without one. */
   tenant: string | null;
+  id: string | null;
   /** Where a token that works once is noted: one store for all objects, never in memory. */
   usedTokens: ReplayStore;
   /**
@@ -102,17 +109,46 @@ export interface ObjectPorts {
   turn<T>(fn: () => T): Promise<T>;
 }
 
+/** A blob that was copied for one try at the move of a space. */
+export interface Reserved {
+  key: string;
+  /** Null until it is stored whole. */
+  stored: { sha256: string; size: number } | null;
+}
+
+/**
+ * The object that holds the keys of the blobs copied for a move, until the space has them
+ * (STORE_PORTABILITY_SPEC §5.5.3). A throw means that it gave no answer. Every call may be repeated.
+ */
+export interface Reservations {
+  /** The keys reserved for this try now, or `aborted`. */
+  keys(importId: string): Promise<Reserved[] | 'aborted'>;
+  /** Close the try to any more copies, and answer with all its keys. */
+  handOver(importId: string): Promise<Reserved[] | 'aborted'>;
+  /** The space has the keys that were handed over. */
+  release(importId: string): Promise<void>;
+  /**
+   * Note the try's keys as unused. `held` says that a space holds the try and has begun to abort it.
+   * Without one, the answer is `finished` once the keys were handed over: they may be in use.
+   */
+  abort(importId: string, held: boolean): Promise<'noted' | 'finished'>;
+}
+
 /** What it hands a space's. */
 export interface Ports extends ObjectPorts {
   sockets: Sockets;
   scheduler: Scheduler;
+  /** Null until there is such an object (IR-73). */
+  reservations: Reservations | null;
+  /** Delete everything that is stored here, as if there had never been a space. */
+  erase(): void;
 }
 
 /** What it hands a user's. */
 export interface UserPorts extends ObjectPorts {
   tenant: string;
-  /** The uid in the object's own name. */
-  uid: string;
+  /** The uid. */
+  id: string;
   /**
    * Make the space `name` for the holder of `token`, with proof that this service minted the id. A
    * throw means that the space object gave no answer.

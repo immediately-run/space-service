@@ -7,14 +7,15 @@ import { join } from 'node:path';
 import type { WebSocket } from 'ws';
 import type { Liveness } from '@immediately-run/edge-auth';
 import { pemKeys, refusal, tokenCheck, type CheckToken, type Trust } from '../core/auth';
-import { bearer, notRouted, readBody, respond, route } from '../core/http';
+import { bearer, notRouted, readBody, respond, route, serviceTokens } from '../core/http';
 import { objectName, partsOf, TENANT } from '../core/names';
-import type { Attachment, Clock, Config, Scheduler, Socket, Store, UserPorts } from '../core/ports';
+import type { Attachment, Clock, Config, Scheduler, Socket, UserPorts } from '../core/ports';
 import { HEARTBEAT_FRAME, PING_FRAME } from '../core/protocol';
+import { serviceCheck, type ServiceCheck } from '../core/service';
 import { SpaceCore } from '../core/space';
 import { UserCore } from '../core/user';
 import { systemClock } from './clock';
-import { MEMORY, Objects } from './objects';
+import { MEMORY, Objects, type LazyStore } from './objects';
 import { SpaceQueues } from './queue';
 import { UsedTokens } from './usedTokens';
 
@@ -95,24 +96,26 @@ export class LocalHost {
   private readonly users: Objects<UserCore>;
   private readonly usedTokens: UsedTokens;
   private readonly check: CheckToken;
+  private readonly service: ServiceCheck;
 
   constructor(opts: LocalOptions) {
     const { dataDir, config } = opts;
     const clock = opts.clock ?? systemClock;
     const trust: Trust = { keys: pemKeys(config.TOKEN_PUBLIC_KEY_PEM), identity: opts.identity ?? null };
     this.check = tokenCheck({ config, trust, clock, tenant: TENANT });
+    this.service = serviceCheck({ config, trust, clock, tenant: TENANT });
     if (dataDir !== MEMORY) mkdirSync(dataDir, { recursive: true });
     const at = (...file: string[]) => (dataDir === MEMORY ? MEMORY : join(dataDir, ...file));
     this.usedTokens = new UsedTokens(at('used-tokens.sqlite'), clock);
 
-    const common = (name: string, store: Store) => ({ store, clock, config, trust, usedTokens: this.usedTokens, turn: <T>(fn: () => T) => this.queues.run(name, fn) });
+    const common = (name: string, store: LazyStore) => ({ store, ...partsOf(name)!, clock, config, trust, usedTokens: this.usedTokens, turn: <T>(fn: () => T) => this.queues.run(name, fn) });
     this.spaces = new Objects(
       (name) => at(spaceFile(name)),
       (name, store) => {
         const sockets = new Set<LocalSocket>();
         const wake = opts.alarm === 'manual' ? null : () => void this.tick(name).catch((e) => console.error('space-service: wake-up failed', e));
         const scheduler: TimerScheduler = new TimerScheduler(() => core.clock.now(), wake);
-        const core: SpaceCore = new SpaceCore({ ...common(name, store), tenant: partsOf(name)!.tenant, sockets: { list: () => [...sockets] }, scheduler });
+        const core: SpaceCore = new SpaceCore({ ...common(name, store), sockets: { list: () => [...sockets] }, scheduler, reservations: null, erase: () => store.erase() });
         return { core, sockets, scheduler };
       },
       ({ sockets, scheduler }) => {
@@ -124,10 +127,9 @@ export class LocalHost {
     this.users = new Objects(
       (name) => at('users', userFile(name)),
       (name, store) => {
-        const { tenant, id: uid } = partsOf(name)!;
         // One process holds both objects, so the call needs no proof of where it comes from.
         const makeSpace: UserPorts['makeSpace'] = (space, token, kind) => this.spaces.use(space, ({ core }) => core.create(token, kind));
-        return new UserCore({ ...common(name, store), tenant, uid, makeSpace });
+        return new UserCore({ ...common(name, store), makeSpace });
       },
     );
   }
@@ -145,6 +147,15 @@ export class LocalHost {
   async handle(req: Request): Promise<Response> {
     const r = route(req.method, req.url);
     if (!r || 'feed' in r) return notRouted();
+    if ('act' in r) {
+      const id = 'uid' in r ? r.uid : r.spaceId;
+      const tokens = serviceTokens(req);
+      const checked = await this.service.tokens(id, { act: r.act, ...tokens });
+      if (!checked.ok) return respond(refusal(checked));
+      const call = { act: r.act, ...tokens, body: await readBody(req) };
+      const name = objectName(TENANT, id);
+      return respond('uid' in r ? await this.users.use(name, (user) => user.serve(call)) : await this.spaces.use(name, ({ core }) => core.serve(call)));
+    }
     const token = bearer(req);
     // The object checks it again. Here it keeps a caller without one from opening a database.
     const checked = await this.check(token);

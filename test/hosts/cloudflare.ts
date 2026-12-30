@@ -17,6 +17,8 @@ export const ISSUER: string = env.TOKEN_ISSUER!;
 export const AUDIENCE: string = env.TOKEN_AUDIENCE!;
 export const SIGNING_JWK: string = env.TEST_SIGNING_JWK;
 export const DRILL_JWK: string = env.TEST_DRILL_JWK;
+export const CALLERS: string = env.TEST_CALLERS;
+export const OWNER_JWK: string = env.TEST_OWNER_JWK;
 
 const worker = () => (exports as unknown as { default: { fetch: (r: Request) => Promise<Response> } }).default;
 

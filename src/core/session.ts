@@ -6,7 +6,7 @@
 // Sockets are the host's; what the core knows of each is its attachment. Everything here but
 // `message` is synchronous, so a change and the frames that tell of it are one turn.
 import type { Refusal } from '@immediately-run/edge-auth';
-import type { Caller, CheckToken } from './auth';
+import type { Caller, CheckToken, Claims } from './auth';
 import { carryOut } from './call';
 import type { Attachment, Ports, Socket } from './ports';
 import { AUTH_REQUIRED_FRAME, CLOSE, FORBIDDEN_FRAME, FRAME, HEARTBEAT_FRAME, HELLO_ANSWER_MS, HELLO_TIMEOUT_MS, parseClientFrame, unavailableFrame, type HelloFrame } from './protocol';
@@ -104,7 +104,7 @@ export async function message(ports: Ports, socket: Socket, text: unknown, check
   // that one still comes, finds nothing due and asks for the next.
   socket.set({ ...before, asked: true, exp: ports.clock.now() + HELLO_ANSWER_MS });
 
-  await carryOut(ports, check, frame.token, admits, (checked) => {
+  await carryOut<Claims, void>(ports, (budget) => check(frame.token, budget), admits, (checked) => {
     // The socket may have been closed while the check ran.
     const a = socket.get();
     if (!a || a.closed) return;

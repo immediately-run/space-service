@@ -23,6 +23,8 @@ export const ISSUER: string = config.TOKEN_ISSUER;
 export const AUDIENCE: string = config.TOKEN_AUDIENCE;
 export const SIGNING_JWK: string = config.TEST_SIGNING_JWK;
 export const DRILL_JWK: string = config.TEST_DRILL_JWK;
+export const CALLERS: string = config.TEST_CALLERS;
+export const OWNER_JWK: string = config.TEST_OWNER_JWK;
 /** Local only: the run's signing key as PKCS#8 PEM, the form the drill reads. */
 export const SIGNING_PEM: string = config.TEST_SIGNING_PEM;
 
