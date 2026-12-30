@@ -4,9 +4,11 @@ import { abortAllDurableObjects, env, reset as resetStorage, runInDurableObject 
 import { exports } from 'cloudflare:workers';
 import { systemClock } from '../../src/cloudflare/clock';
 import type { Space } from '../../src/cloudflare/space';
+import type { User } from '../../src/cloudflare/user';
 import { feedPath } from '../../src/core/http';
 import { objectName, TENANT } from '../../src/core/names';
 import type { SpaceCore } from '../../src/core/space';
+import type { UserCore } from '../../src/core/user';
 import type { RawSocket } from '../lib/harness';
 import type { FakeState } from '../lib/identity';
 
@@ -33,8 +35,21 @@ export async function open(spaceId: string): Promise<RawSocket> {
 }
 
 /** Run `fn` with a space's core, inside its object. */
-export function withCore<T>(spaceId: string, fn: (core: SpaceCore) => T): Promise<T> {
+export function withCore<T>(spaceId: string, fn: (core: SpaceCore) => Promise<T> | T): Promise<T> {
   return runInDurableObject(env.SPACE.get(env.SPACE.idFromName(objectName(TENANT, spaceId))), (o: Space) => fn(o.core));
+}
+
+/** The same for a user's core. */
+export function withUser<T>(uid: string, fn: (core: UserCore) => Promise<T> | T): Promise<T> {
+  return runInDurableObject(env.USER.get(env.USER.idFromName(objectName(TENANT, uid))), (o: User) => fn(o.core!));
+}
+
+/** Everything that is stored under a space's id: tables, the platform's included, and the alarm. */
+export function traces(spaceId: string): Promise<string[]> {
+  return runInDurableObject(env.SPACE.get(env.SPACE.idFromName(objectName(TENANT, spaceId))), async (_, { storage }) => {
+    const tables = storage.sql.exec<{ name: string }>('SELECT name FROM sqlite_master').toArray().map((t) => t.name);
+    return (await storage.getAlarm()) === null ? tables : [...tables, 'an alarm'];
+  });
 }
 
 /** Every object's storage outlasts it, so there is nothing to ask for. */

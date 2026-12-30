@@ -4,8 +4,8 @@
 //
 // An answer other than yes is decided before anything looks for the space, so it is the same for
 // every id (P7). A check that can't be made is `unavailable`, never yes.
-import { type Budget, type KeyRing, type KeySource, keyRing, type Liveness, pinnedKeys, type Refusal, unavailable, userVerifier } from '@immediately-run/edge-auth';
-import type { Clock, Config } from './ports';
+import { type Budget, FORBIDDEN as WRONG, type KeyRing, type KeySource, keyRing, type Liveness, pinnedKeys, type Refusal, unavailable, userVerifier } from '@immediately-run/edge-auth';
+import type { ObjectPorts } from './ports';
 import { ERROR, FORBIDDEN, fail, type Reply } from './protocol';
 
 /** Staging's identity. The drill signs in its name, and only staging's configuration names it. */
@@ -20,6 +20,8 @@ export interface Caller {
 /** What the service keeps of a verified token. */
 export interface Claims extends Caller {
   tenant: string;
+  /** Set for a CI token, which works once: `carryOut` uses it up under this name. */
+  useId: string | null;
 }
 
 export type Checked = { ok: true; claims: Claims } | Refusal;
@@ -32,19 +34,21 @@ export interface Trust {
   identity: Liveness | null;
 }
 
-/** The service's one check of a user's token. */
-export function tokenCheck(p: { config: Config; trust: Trust; clock: Clock }): CheckToken {
+/**
+ * The service's one check of a user's token. `tenant`, and for a user object `uid`, are those in the
+ * object's own name: a token of anybody else is refused like any wrong one.
+ */
+export function tokenCheck(p: Pick<ObjectPorts, 'config' | 'trust' | 'clock' | 'tenant'> & { uid?: string }): CheckToken {
   const { TOKEN_ISSUER: issuer, TOKEN_AUDIENCE: audience } = p.config;
   if (!issuer || !audience) return () => Promise.resolve(unavailable());
   // The library refuses, by a throw, an audience that no user's token may have.
-  const verifier = userVerifier({ issuer, audience: audience as 'space-service', keys: p.trust.keys, identity: p.trust.identity, now: () => p.clock.now() });
+  const verifier = userVerifier({ issuer, audience: audience as 'space-service', keys: p.trust.keys, identity: p.trust.identity, now: () => p.clock.now(), tenants: p.tenant === null ? [] : [p.tenant] });
   return async (token, budget) => {
     const checked = await verifier.verify(token, budget);
     if (!checked.ok) return checked;
     const { uid, tenant, expiresAt, useId } = checked.token;
-    // It works once, and nothing here remembers a used one yet.
-    if (useId !== null) return unavailable();
-    return { ok: true, claims: { uid, tenant, exp: expiresAt } };
+    if (p.uid !== undefined && p.uid !== uid) return WRONG;
+    return { ok: true, claims: { uid, tenant, exp: expiresAt, useId } };
   };
 }
 

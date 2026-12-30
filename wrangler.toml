@@ -1,5 +1,6 @@
 # The space service on Cloudflare (STORE_PORTABILITY_SPEC §5.5.1): a Worker that verifies the
-# token and routes, and one SQLite-backed Durable Object per space.
+# token and routes, one SQLite-backed Durable Object per space and one per user, and one for each token
+# that works once.
 #
 # The top level is what the test suite loads; it has no route and is never deployed. The only
 # deployment is `[env.staging]` (R3-1283). There is no production environment.
@@ -8,6 +9,8 @@
 # binding IDENTITY, which staging gets once that Worker is deployed there (README, "Staging"): a
 # binding to a Worker that doesn't exist fails the deploy. TOKEN_PUBLIC_KEY_PEM is the drill's key, a
 # Worker secret, and trusted only where TOKEN_ISSUER is staging's (src/cloudflare/trust.ts).
+# SPACE_SERVICE_CALL_KEY, a secret too, seals the calls between this Worker's own objects. Without it
+# no space can be created (src/cloudflare/calls.ts).
 name = "space-service"
 workers_dev = false
 preview_urls = false
@@ -18,10 +21,22 @@ compatibility_date = "2026-09-01"
 name = "SPACE"
 class_name = "Space"
 
+[[durable_objects.bindings]]
+name = "USER"
+class_name = "User"
+
+[[durable_objects.bindings]]
+name = "USED_TOKENS"
+class_name = "UsedTokens"
+
 # Inherited by every environment.
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Space"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["User", "UsedTokens"]
 
 [[rules]]
 type = "Text"
@@ -46,3 +61,11 @@ TOKEN_AUDIENCE = "space-service"
 [[env.staging.durable_objects.bindings]]
 name = "SPACE"
 class_name = "Space"
+
+[[env.staging.durable_objects.bindings]]
+name = "USER"
+class_name = "User"
+
+[[env.staging.durable_objects.bindings]]
+name = "USED_TOKENS"
+class_name = "UsedTokens"

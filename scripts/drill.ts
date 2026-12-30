@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { FeedClient } from '../src/client/feedClient';
-import { SpaceClient } from '../src/client/spaceClient';
+import { createSpace, SpaceClient } from '../src/client/spaceClient';
 import { STAGING_ISSUER } from '../src/core/auth';
 import { DRILL_AUDIENCE, minter } from '../src/drill/mint';
 import { summarize } from '../src/drill/report';
@@ -35,15 +35,13 @@ if (!values.target || !values['key-file']) {
 const origin = values.target.replace(/\/+$/, '');
 const clock = { now: () => performance.timeOrigin + performance.now() };
 const mint = await minter(readFileSync(values['key-file'], 'utf8'), clock, { audience: values.audience, issuer: values.issuer });
-const spaceId = `drill-${randomUUID()}`;
-const feedUrl = new SpaceClient({ origin, spaceId, token: () => '' }).feedUrl;
 
 const samples = await runScenario({
-  spaceId,
-  api: (token) => new SpaceClient({ origin, spaceId, token }),
-  feed: ({ token, events }) => {
+  createSpace: (token, kind) => createSpace({ origin, token }, kind, randomUUID()),
+  api: (spaceId, token) => new SpaceClient({ origin, spaceId, token }),
+  feed: ({ spaceId, token, events }) => {
     const sockets = stallable();
-    const client = new FeedClient({ url: feedUrl, WebSocket: sockets.WebSocket, clock, token, events });
+    const client = new FeedClient({ url: new SpaceClient({ origin, spaceId, token }).feedUrl, WebSocket: sockets.WebSocket, clock, token, events });
     return {
       start: () => client.start(),
       stop: () => {

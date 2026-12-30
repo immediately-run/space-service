@@ -1,26 +1,28 @@
 // client.test.ts (Node only) — the client's comment and channel calls against the real service: what
 // they send is accepted, and what an error carries reaches the caller.
 import { expect, inject, it } from 'vitest';
-import { SpaceClient } from '../../src/client/spaceClient';
-import { MAX_MESSAGE_BYTES } from '../../src/core/protocol';
+import { createSpace, SpaceClient, type ServiceOptions } from '../../src/client/spaceClient';
+import { MAX_MESSAGE_BYTES, type SpaceKind } from '../../src/core/protocol';
 import { LocalHost } from '../../src/local/host';
 import { mint } from '../lib/harness';
 
-/** A host of its own, and a client of it for each person. */
-function service(more: object = {}) {
+/** A host of its own with a space, and a client of it for each person. */
+async function service(kind: SpaceKind, more: object = {}) {
   const host = new LocalHost({ dataDir: ':memory:', config: { ...inject('localConfig'), ...more } });
-  const as = async (uid: string) => {
+  const options = async (uid: string): Promise<ServiceOptions> => {
     const token = await mint(uid);
-    return new SpaceClient({ origin: 'http://x', spaceId: 's', token: () => token, fetch: (url, init) => host.handle(new Request(url, init)) });
+    return { origin: 'http://x', token: () => token, fetch: (url, init) => host.handle(new Request(url, init)) };
   };
+  const made = await createSpace(await options('user:owner'), kind, 'a');
+  if (!made.ok) throw new Error(made.error);
+  const as = async (uid: string) => new SpaceClient({ ...(await options(uid)), spaceId: made.spaceId });
   return { host, as };
 }
 
 it('sends, reads, removes, moves and limits comments, and passes on an error’s details', async () => {
-  const { host, as } = service();
+  const { host, as } = await service('personal');
   const [owner, reader] = [await as('user:owner'), await as('user:r')];
   try {
-    await owner.create('personal');
     await owner.put('/doc', 1);
     expect(await owner.roomSend({ subject: '/doc', retryKey: 'k', body: 'x' })).toEqual({ ok: false, error: 'notShared' });
     expect(await owner.setRole('user:r', 'reader')).toEqual({ ok: false, error: 'notShared' });
@@ -55,10 +57,9 @@ it('sends, reads, removes, moves and limits comments, and passes on an error’s
 });
 
 it('makes, manages, lists, declines and writes to a channel', async () => {
-  const { host, as } = service();
+  const { host, as } = await service('shared');
   const [owner, reader] = [await as('user:owner'), await as('user:r')];
   try {
-    await owner.create('shared');
     await owner.setRole('user:r', 'reader');
     const made = await reader.roomCreate('key', 'plans');
     if (!made.ok) throw new Error(made.error);
@@ -80,10 +81,9 @@ it('makes, manages, lists, declines and writes to a channel', async () => {
 });
 
 it('has no channels on a service that was not told to have them', async () => {
-  const { host, as } = service({ CHANNELS: undefined });
+  const { host, as } = await service('shared', { CHANNELS: undefined });
   const owner = await as('user:owner');
   try {
-    await owner.create('shared');
     const off = { ok: false, error: 'unavailable', retryAfter: expect.any(Number) };
     expect(await owner.roomList()).toEqual(off);
     expect(await owner.roomCreate('key', 'plans')).toEqual(off);

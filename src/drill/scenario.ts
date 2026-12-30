@@ -5,9 +5,9 @@
 //
 // It measures and records. It judges nothing: there is no threshold in here.
 import type { FeedEvents, RevokedReason } from '../client/feedClient';
-import type { SpaceClient } from '../client/spaceClient';
+import type { createSpace, SpaceClient } from '../client/spaceClient';
 import type { Clock } from '../core/ports';
-import { CHANNEL_LOST_MS, ROLE, SPACE_KIND, type Role } from '../core/protocol';
+import { CHANNEL_LOST_MS, ROLE, SPACE_KIND, type Role, type SpaceKind } from '../core/protocol';
 
 /** A feed as the scenario drives it. */
 export interface DrillFeed {
@@ -23,11 +23,12 @@ export interface DrillFeed {
 export type Token = () => Promise<string>;
 
 export interface ScenarioDeps {
-  spaceId: string;
-  /** The verbs, as the holder of `token`. */
-  api(token: Token): Pick<SpaceClient, 'create' | 'put' | 'setRole' | 'softDelete'>;
-  /** A feed, as the holder of `token`. `loss` marks the channel-loss leg's feed. */
-  feed(args: { token: Token; events: FeedEvents; loss: boolean }): DrillFeed;
+  /** Make the drill's space, as the holder of `token`. */
+  createSpace(token: Token, kind: SpaceKind): ReturnType<typeof createSpace>;
+  /** The space's verbs, as the holder of `token`. */
+  api(spaceId: string, token: Token): Pick<SpaceClient, 'put' | 'setRole' | 'softDelete'>;
+  /** A feed of the space, as the holder of `token`. `loss` marks the channel-loss leg's feed. */
+  feed(args: { spaceId: string; token: Token; events: FeedEvents; loss: boolean }): DrillFeed;
   mint(uid: string): Promise<string>;
   clock: Clock;
   /** The clock the channel-loss feed runs on, when it is not `clock`. */
@@ -82,7 +83,8 @@ export async function runScenario(d: ScenarioDeps): Promise<Samples> {
   const [owner, writer] = uids;
   const lossUid = uids[uids.length - 1];
   const tokenOf = (uid: string): Token => () => d.mint(uid);
-  const as = (uid: string) => d.api(tokenOf(uid));
+  let spaceId = '';
+  const as = (uid: string) => d.api(spaceId, tokenOf(uid));
 
   async function until(done: () => boolean, what: string, on: Clock = clock, limit: number = timeoutMs): Promise<void> {
     const deadline = on.now() + limit;
@@ -106,7 +108,7 @@ export async function runScenario(d: ScenarioDeps): Promise<Samples> {
 
   try {
     // One space; one owner, one writer, the rest readers.
-    await must(as(owner).create(SPACE_KIND.shared), 'create');
+    spaceId = (await must(d.createSpace(tokenOf(owner), SPACE_KIND.shared), 'createSpace')).spaceId;
     await must(as(owner).setRole(writer, ROLE.writer), 'setRole writer');
     for (const uid of uids.slice(2)) await must(as(owner).setRole(uid, ROLE.reader), 'setRole reader');
 
@@ -115,6 +117,7 @@ export async function runScenario(d: ScenarioDeps): Promise<Samples> {
       const log: FeedEvent[] = (events[uid] = []);
       const counts: Record<string, number> = (frames[uid] = {});
       const feed = d.feed({
+        spaceId,
         token: tokenOf(uid),
         loss: false,
         events: {
@@ -134,6 +137,7 @@ export async function runScenario(d: ScenarioDeps): Promise<Samples> {
     const loss: Samples['loss'] = { uid: lossUid, stalledAt: 0, lastFrameAt: 0, firedAt: null, reason: null };
     let lossLive = false;
     const lossFeed = d.feed({
+      spaceId,
       token: tokenOf(lossUid),
       loss: true,
       events: {
@@ -190,7 +194,7 @@ export async function runScenario(d: ScenarioDeps): Promise<Samples> {
     await until(() => loss.firedAt !== null, 'the channel-loss watchdog', lossClock, CHANNEL_LOST_MS + timeoutMs);
     loss.lastFrameAt = lossFeed.lastFrameAt();
 
-    return { spaceId: d.spaceId, members: uids, writes, tail, events, frames, downgrade, softDelete, loss };
+    return { spaceId, members: uids, writes, tail, events, frames, downgrade, softDelete, loss };
   } finally {
     for (const feed of [...feeds.values(), ...extra]) feed.stop();
   }

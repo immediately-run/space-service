@@ -5,8 +5,9 @@
 //
 // Sockets are the host's; what the core knows of each is its attachment. Everything here but
 // `message` is synchronous, so a change and the frames that tell of it are one turn.
-import { AUTH_REQUIRED, type Refusal } from '@immediately-run/edge-auth';
-import { live, type Caller, type CheckToken } from './auth';
+import type { Refusal } from '@immediately-run/edge-auth';
+import type { Caller, CheckToken } from './auth';
+import { carryOut } from './call';
 import type { Attachment, Ports, Socket } from './ports';
 import { AUTH_REQUIRED_FRAME, CLOSE, FORBIDDEN_FRAME, FRAME, HEARTBEAT_FRAME, HELLO_ANSWER_MS, HELLO_TIMEOUT_MS, parseClientFrame, unavailableFrame, type HelloFrame } from './protocol';
 
@@ -61,7 +62,7 @@ export function opened(ports: Ports, socket: Socket): void {
 }
 
 /** The answer to a refused hello, and its close. */
-export function refuse(socket: Socket, why?: Refusal): void {
+function refuse(socket: Socket, why?: Refusal): void {
   if (why?.error === 'auth-required') {
     send(socket, AUTH_REQUIRED_FRAME);
     close(socket, CLOSE.authRequired);
@@ -80,13 +81,11 @@ function protocolError(ports: Ports, socket: Socket): void {
 }
 
 /**
- * A text frame from a socket. `admit` is asked once, for a hello whose token verified: it reads
- * whether this caller may subscribe, and either sets the socket's attachment, answers and returns
- * true, or returns false having done nothing. It runs in the turn that decides.
- *
- * This awaits exactly once — the check of the token — and decides nothing before it.
+ * A text frame from a socket. `admits` says whether a caller may subscribe. `admit` is asked once, for
+ * a hello whose token verified, in the turn that decides: it looks again, and either sets the
+ * socket's attachment, answers and returns true, or returns false having done nothing.
  */
-export async function message(ports: Ports, socket: Socket, text: unknown, check: CheckToken, admit: (caller: Caller, hello: HelloFrame) => boolean): Promise<void> {
+export async function message(ports: Ports, socket: Socket, text: unknown, check: CheckToken, admits: (caller: Caller) => boolean, admit: (caller: Caller, hello: HelloFrame) => boolean): Promise<void> {
   const frame = parseClientFrame(text);
   if (frame?.type === FRAME.ping) {
     // A host answers pings itself, without waking the core; this is the same answer.
@@ -105,16 +104,15 @@ export async function message(ports: Ports, socket: Socket, text: unknown, check
   // that one still comes, finds nothing due and asks for the next.
   socket.set({ ...before, asked: true, exp: ports.clock.now() + HELLO_ANSWER_MS });
 
-  const checked = await check(frame.token);
-
-  // One turn from here. The socket may have been closed while the check ran.
-  const a = socket.get();
-  if (!a || a.closed) return;
-  if (!checked.ok) refuse(socket, checked);
-  else if (!live(checked.claims, ports.clock.now())) refuse(socket, AUTH_REQUIRED);
-  else if (admit(checked.claims, frame)) return;
-  else refuse(socket);
-  reschedule(ports);
+  await carryOut(ports, check, frame.token, admits, (checked) => {
+    // The socket may have been closed while the check ran.
+    const a = socket.get();
+    if (!a || a.closed) return;
+    if (!checked.ok) refuse(socket, checked);
+    else if (admit(checked.claims, frame)) return;
+    else refuse(socket);
+    reschedule(ports);
+  });
 }
 
 /**

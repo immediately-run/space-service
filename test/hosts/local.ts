@@ -1,6 +1,6 @@
 // local.ts — the conformance suite's Node host: the same core on `node:sqlite` behind the
 // per-space queues, served on a real port in this process, with the run's bindings.
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,8 @@ import { feedPath } from '../../src/core/http';
 import { askIdentity } from '../../src/core/identity';
 import { objectName, TENANT } from '../../src/core/names';
 import type { SpaceCore } from '../../src/core/space';
-import { LocalHost } from '../../src/local/host';
+import type { UserCore } from '../../src/core/user';
+import { LocalHost, spaceFile } from '../../src/local/host';
 import { serve } from '../../src/local/server';
 import type { RawSocket } from '../lib/harness';
 import { FakeIdentity, type FakeState } from '../lib/identity';
@@ -81,14 +82,21 @@ export function open(spaceId: string): Promise<RawSocket> {
   });
 }
 
-/** Run `fn` with a space's core, in its turn in the space's queue. */
-export function withCore<T>(spaceId: string, fn: (core: SpaceCore) => T): Promise<T> {
+/** Run `fn` with a space's core. */
+export async function withCore<T>(spaceId: string, fn: (core: SpaceCore) => Promise<T> | T): Promise<T> {
+  return fn(host.core(objectName(TENANT, spaceId)));
+}
+
+/** The same for a user's core. */
+export async function withUser<T>(uid: string, fn: (core: UserCore) => Promise<T> | T): Promise<T> {
+  return fn(host.user(objectName(TENANT, uid)));
+}
+
+/** Everything that is stored under a space's id: its file, or what is in its database. */
+export async function traces(spaceId: string): Promise<string[]> {
   const name = objectName(TENANT, spaceId);
-  return host.queues.run(name, () => {
-    const core = host.core(name);
-    if (!core) throw new Error(`no such space: ${spaceId}`);
-    return fn(core);
-  });
+  if (dataDir !== MEMORY) return readdirSync(dataDir).filter((f) => f.startsWith(spaceFile(name)));
+  return host.core(name).store.empty() ? [] : ['a database'];
 }
 
 /** Begin again with the databases on disk, for a test that calls `restart`. */

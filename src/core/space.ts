@@ -1,11 +1,16 @@
 // space.ts — one space's core (STORE_PORTABILITY_SPEC §5.5.1): the same class, unmodified, inside
-// a Durable Object and inside the Node host. A host gives it its ports and passes it three
-// things: verified requests, feed-socket events, and the wake-up it asked for.
+// a Durable Object and inside the Node host. A host gives it its ports and passes it calls with
+// their tokens, feed-socket events, and the wake-up it asked for. It trusts nothing a host says
+// about a caller, because on Cloudflare any Worker on the account can call the object.
 //
 // `request`, `alarm`, `opened` and `closed` are synchronous: one call is one turn, with no point
-// at which another request can run. `message` awaits exactly once — the check of the token — and
-// decides nothing before it; everything after it is one turn too.
-import { AUTH_REQUIRED, live, tokenCheck, type Caller, type CheckToken } from './auth';
+// at which another request can run. `call` and `message` go through the steps of call.ts, which
+// waits only between turns.
+//
+// There may be no space: then the database is empty, every caller is refused like a stranger, and
+// nothing is written until `create`.
+import { AUTH_REQUIRED, live, refusal, tokenCheck, type Caller, type CheckToken } from './auth';
+import { carryOut } from './call';
 import * as channels from './channels';
 import { migrate } from './db';
 import * as feed from './feed';
@@ -27,7 +32,6 @@ import {
   fail,
   ok,
   parseCommit,
-  parseCreate,
   parseRead,
   parseRoomCreate,
   parseRoomId,
@@ -46,10 +50,15 @@ import {
   type Changeset,
   type Move,
   type Reply,
+  type Role,
   type RoomLimits,
+  type SpaceKind,
   type Verb,
 } from './protocol';
 import * as session from './session';
+
+/** Thrown to undo a trial. */
+const UNDO = Symbol('undo');
 
 export class SpaceCore {
   /** The core's clock. A test replaces it; nothing else in the core reads time. */
@@ -60,6 +69,8 @@ export class SpaceCore {
   channels: ReadonlySet<ChannelPart>;
   private readonly ports: Ports;
   private readonly check: CheckToken;
+  /** Whether there is a space here, a deleted one included. */
+  private exists: boolean;
 
   constructor(ports: Omit<Ports, 'clock'> & { clock: Clock }) {
     this.clock = ports.clock;
@@ -67,32 +78,87 @@ export class SpaceCore {
     const core = this;
     this.ports = { ...ports, clock: { now: () => core.clock.now() } };
     this.check = tokenCheck(this.ports);
-    migrate(ports.store);
+    this.exists = !ports.store.empty();
+    if (this.exists) migrate(ports.store);
   }
 
   get store() {
     return this.ports.store;
   }
 
-  // ── Verbs ───────────────────────────────────────────────────────────────────────────────
+  /** The caller's role as the space's own tables have it now; null too where there is no space. */
+  private roleOf(caller: Caller): Role | null {
+    return this.exists ? members.roleOf(this.ports.store, caller.uid) : null;
+  }
+
+  // ── Creation ────────────────────────────────────────────────────────────────────────────
 
   /**
-   * One verb for a caller whose token a host has verified. The claims are checked again here,
-   * on the core's clock, and the caller's role is read from the space's own tables in this turn.
-   * Authority is decided before the body is looked at, so an ungranted caller learns nothing
-   * from how a request is refused.
+   * Make the space for whom `token` speaks. The host vouches that this service minted the id: nothing
+   * here could tell. The same creation again changes nothing and succeeds, because the user object
+   * asks again when it got no answer. A token that works once was used up there, so it is only
+   * checked here.
    */
-  request(verb: Verb, claims: Caller, body: unknown): Reply {
-    const { store } = this.ports;
-    if (!live(claims, this.clock.now())) return AUTH_REQUIRED;
-    if (verb === VERB.create) {
-      // Anyone may create, so the body comes first and is refused alike whether the id is taken.
-      const q = parseCreate(body);
-      if (!q) return fail(ERROR.invalid);
-      return members.create(store, claims.uid, q.kind) ? ok({ seq: 0 }) : FORBIDDEN;
-    }
+  async create(token: unknown, kind: SpaceKind): Promise<Reply> {
+    const checked = await this.check(token);
+    return this.ports.turn(() => {
+      if (!checked.ok) return refusal(checked);
+      const { claims } = checked;
+      if (!live(claims, this.clock.now())) return AUTH_REQUIRED;
+      const { store } = this.ports;
+      const space = this.exists ? members.spaceRow(store) : null;
+      if (space) return space.owner === claims.uid ? ok() : FORBIDDEN;
+      store.transaction(() => {
+        migrate(store);
+        members.create(store, claims.uid, kind);
+      });
+      this.exists = true;
+      return ok();
+    });
+  }
 
-    const role = members.roleOf(store, claims.uid);
+  // ── Verbs ───────────────────────────────────────────────────────────────────────────────
+
+  /** One verb, from the caller's token to the answer. */
+  call(verb: Verb, token: unknown, body: unknown): Promise<Reply> {
+    return carryOut(
+      this.ports,
+      this.check,
+      token,
+      (claims) => this.trial(verb, claims, body).body.error !== ERROR.forbidden,
+      (checked) => (checked.ok ? this.request(verb, checked.claims, body) : refusal(checked)),
+    );
+  }
+
+  /**
+   * What the verb would answer, with nothing changed and no socket told. A check of its own for "is
+   * this caller admitted" would have to repeat what every verb looks at, and could drift from it.
+   */
+  private trial(verb: Verb, caller: Caller, body: unknown): Reply {
+    if (!this.roleOf(caller)) return FORBIDDEN;
+    const mute: Ports = { ...this.ports, sockets: { list: () => [] }, scheduler: { set: () => undefined } };
+    let reply = FORBIDDEN;
+    try {
+      this.ports.store.transaction(() => {
+        reply = this.request(verb, caller, body, mute);
+        throw UNDO;
+      });
+    } catch (e) {
+      if (e !== UNDO) throw e;
+    }
+    return reply;
+  }
+
+  /**
+   * One verb for a verified caller, in one turn. The token's expiry is looked at again here, on the
+   * core's clock, and the caller's role is read from the space's own tables. Authority is decided
+   * before the body is looked at, so an ungranted caller learns nothing from how a request is
+   * refused.
+   */
+  request(verb: Verb, claims: Caller, body: unknown, ports: Ports = this.ports): Reply {
+    const { store } = ports;
+    if (!live(claims, this.clock.now())) return AUTH_REQUIRED;
+    const role = this.roleOf(claims);
     if (!role) return FORBIDDEN;
 
     switch (verb) {
@@ -111,7 +177,7 @@ export class SpaceCore {
         const set = verb === VERB.commit ? parseCommit(body) : parseSingle(body, verb === VERB.put ? OP.put : OP.delete);
         if (set === ERROR.boundExceeded) return fail(ERROR.boundExceeded);
         if (!set) return fail(ERROR.invalid);
-        return this.write(set, verb === VERB.put);
+        return this.write(ports, set, verb === VERB.put);
       }
       case VERB.setRole:
       case VERB.unshare: {
@@ -123,7 +189,7 @@ export class SpaceCore {
         if (effect === 'anchor') return fail(ERROR.invalid);
         if (effect === 'private') return fail(ERROR.notShared);
         // The push and the close are this same turn (R-STORE-3).
-        if (effect) feed.authorityChanged(this.ports, effect.uid, effect.role);
+        if (effect) feed.authorityChanged(ports, effect.uid, effect.role);
         return ok({ seq: files.head(store) });
       }
       case VERB.convertSpaceToShared: {
@@ -131,14 +197,14 @@ export class SpaceCore {
         if (!isAnchor(store, claims.uid)) return FORBIDDEN;
         // Whoever is connected took the space for Private. Only the owner can be, and their
         // clients connect again and read the kind anew.
-        if (members.convertToShared(store)) feed.authorityChanged(this.ports, claims.uid, role);
+        if (members.convertToShared(store)) feed.authorityChanged(ports, claims.uid, role);
         return ok({ seq: files.head(store) });
       }
       case VERB.softDelete: {
         if (role !== ROLE.owner) return FORBIDDEN;
         const seq = files.head(store);
         members.softDelete(store);
-        feed.revokeAll(this.ports);
+        feed.revokeAll(ports);
         return ok({ seq });
       }
       // Any member, readers included: a comment is not a file (MAILBOXES_SPEC R-MB-21).
@@ -201,8 +267,8 @@ export class SpaceCore {
     }
   }
 
-  private write(set: Changeset, single: boolean): Reply {
-    const { store } = this.ports;
+  private write(ports: Ports, set: Changeset, single: boolean): Reply {
+    const { store } = ports;
     let unmoved: Move[] | undefined;
     const result = store.transaction(() => {
       const committed = files.commit(store, set.changes, set.opId, this.clock.now());
@@ -211,7 +277,7 @@ export class SpaceCore {
       return committed;
     });
     if ('conflict' in result) return fail(ERROR.conflict, { paths: result.conflict });
-    if (result.changes.length) feed.broadcast(this.ports, result.seq, result.changes, set.opId);
+    if (result.changes.length) feed.broadcast(ports, result.seq, result.changes, set.opId);
     return ok(single ? { seq: result.seq, rev: result.seq } : { seq: result.seq, ...(unmoved ? { unmoved } : {}) });
   }
 
@@ -224,11 +290,18 @@ export class SpaceCore {
 
   /** A text frame from a feed socket. Its hello is accepted from a member, in the role they hold. */
   message(socket: Socket, text: unknown): Promise<void> {
-    return session.message(this.ports, socket, text, this.check, (claims, hello) => {
-      const role = members.roleOf(this.ports.store, claims.uid);
-      if (role) feed.admit(this.ports, socket, claims, role, hello.sinceSeq);
-      return role !== null;
-    });
+    return session.message(
+      this.ports,
+      socket,
+      text,
+      this.check,
+      (caller) => this.roleOf(caller) !== null,
+      (caller, hello) => {
+        const role = this.roleOf(caller);
+        if (role) feed.admit(this.ports, socket, caller, role, hello.sinceSeq);
+        return role !== null;
+      },
+    );
   }
 
   /** A feed socket closed, from either end. */

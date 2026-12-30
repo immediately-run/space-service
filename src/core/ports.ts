@@ -1,8 +1,9 @@
 // ports.ts — the platform services the core needs, one small interface each
 // (STORE_PORTABILITY_SPEC §5.5.1). Everything under src/core/ names only these; src/cloudflare/
 // and src/local/ each implement them. Nothing here imports a platform.
+import type { ReplayStore } from '@immediately-run/edge-auth';
 import type { Trust } from './auth';
-import type { Role } from './protocol';
+import type { Reply, Role, SpaceKind } from './protocol';
 
 /** A value SQLite stores and returns. */
 export type SqlValue = ArrayBuffer | string | number | null;
@@ -15,7 +16,7 @@ export interface Cursor<T> {
 }
 
 /**
- * The space's database. Synchronous on both hosts — the Durable Object's SQLite and
+ * An object's database. Synchronous on both hosts — the Durable Object's SQLite and
  * `node:sqlite` alike — so a core operation that does not await is one atomic turn.
  */
 export interface Store {
@@ -25,6 +26,8 @@ export interface Store {
   script(sql: string): void;
   /** Run `fn` as one transaction (nestable): its writes commit together or not at all. */
   transaction<T>(fn: () => T): T;
+  /** Whether nothing was ever written here. Asking writes nothing. */
+  empty(): boolean;
 }
 
 /** The core's only source of time: epoch milliseconds. */
@@ -82,12 +85,37 @@ export interface Config {
   CHANNELS?: string;
 }
 
-/** What a host hands the core. */
-export interface Ports {
+/** What a host hands every object's core. */
+export interface ObjectPorts {
   store: Store;
   clock: Clock;
-  sockets: Sockets;
-  scheduler: Scheduler;
   config: Config;
   trust: Trust;
+  /** The tenant in the object's own name, or null for an object without one. */
+  tenant: string | null;
+  /** Where a token that works once is noted: one store for all objects, never in memory. */
+  usedTokens: ReplayStore;
+  /**
+   * Run `fn`, which doesn't wait, as one turn of this object. A call waits only between its turns, so
+   * that one which hangs holds up no other.
+   */
+  turn<T>(fn: () => T): Promise<T>;
+}
+
+/** What it hands a space's. */
+export interface Ports extends ObjectPorts {
+  sockets: Sockets;
+  scheduler: Scheduler;
+}
+
+/** What it hands a user's. */
+export interface UserPorts extends ObjectPorts {
+  tenant: string;
+  /** The uid in the object's own name. */
+  uid: string;
+  /**
+   * Make the space `name` for the holder of `token`, with proof that this service minted the id. A
+   * throw means that the space object gave no answer.
+   */
+  makeSpace(name: string, token: unknown, kind: SpaceKind): Promise<Reply>;
 }

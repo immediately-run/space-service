@@ -7,6 +7,7 @@ import { parse } from 'smol-toml';
 import { expect, it } from 'vitest';
 import { trustOf, type TrustEnv } from '../../src/cloudflare/trust';
 import { STAGING_ISSUER, tokenCheck } from '../../src/core/auth';
+import { TENANT } from '../../src/core/names';
 import { mint, signer } from '../lib/harness';
 
 interface Settings {
@@ -27,7 +28,7 @@ const identity = { getKeys: () => Promise.resolve([users.jwk]), sessionLive: not
 
 const outcome = async (env: TrustEnv, token: string) => {
   const clock = { now: () => Date.now() };
-  const checked = await tokenCheck({ config: env, trust: trustOf(env, clock), clock })(token);
+  const checked = await tokenCheck({ config: env, trust: trustOf(env, clock), clock, tenant: TENANT })(token);
   return checked.ok ? 'ok' : checked.error;
 };
 

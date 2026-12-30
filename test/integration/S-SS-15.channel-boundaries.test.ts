@@ -4,14 +4,12 @@ import { call, withCore } from '#host';
 import { verbPath } from '../../src/core/http';
 import { ROOM_LIMITS } from '../../src/core/protocol';
 import { channel, switchOn } from '../lib/channels';
-import { api, mint, newSpace, newSpaceId, setClock } from '../lib/harness';
+import { api, create, mint, newSpace, setClock } from '../lib/harness';
 
-it('S-SS-15: the public create verb cannot set or certify purpose', async () => {
+it('S-SS-15: a creation cannot set or certify purpose', async () => {
   const owner = await mint('user:owner');
   for (const purpose of ['contact', 'proposal', 'ordinary']) {
-    const spaceId = newSpaceId();
-    expect((await api(spaceId, owner, 'create', { kind: 'shared', purpose })).status).toBe(400);
-    expect((await api(spaceId, owner, 'roomCreate', { createKey: 'key', name: 'plans' })).status).toBe(403);
+    expect((await create(owner, { kind: 'shared', opId: 'a', purpose })).status).toBe(400);
   }
 });
 
@@ -55,7 +53,7 @@ it('S-SS-15: every admitted named reader has an exact, disclosable identity', as
   const { spaceId, w, id, manage, role, readers, send, read } = await channel();
   const bad = 'person\0more';
   const token = await mint('user:' + bad);
-  expect((await api(newSpaceId(), token, 'create', { kind: 'shared' })).status).toBe(403);
+  expect((await create(token, { kind: 'shared', opId: 'a' })).status).toBe(403);
   expect((await role(bad, 'reader')).status).toBe(400);
   expect((await manage(w, { op: 'grant', to: ['user:' + bad], right: 'r' })).status).toBe(400);
   expect((await role('person', 'reader')).status).toBe(200);

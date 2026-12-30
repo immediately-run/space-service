@@ -15,6 +15,8 @@ export const MOVES_BOUND = 50;
 export const FEED_RETENTION = 256;
 export const MAX_PATH_BYTES = 1024;
 export const MAX_OP_ID_LENGTH = 128;
+/** How long an answer is kept for the same request, sent again with its `opId`. */
+export const REPLY_KEPT_MS = 24 * 60 * 60 * 1000;
 export const MAX_UID_LENGTH = 256;
 /** The largest message, as the UTF-8 bytes of its canonical payload (MAILBOXES_SPEC R-MB-10). */
 export const MAX_MESSAGE_BYTES = 16 * 1024;
@@ -65,6 +67,8 @@ export const CHANGE_BOUND = 100;
 export const ROOM_LIST_LIMIT = 50;
 /** What a caller is told to wait, in seconds, when a part of channels is switched off. */
 export const SWITCHED_OFF_RETRY_AFTER = 60;
+/** The same, when another part of the service gave no answer. */
+export const OUTAGE_RETRY_AFTER = 5;
 /** The largest request body either host reads. */
 export const MAX_BODY_BYTES = 32 * 1024 * 1024;
 /** A snapshot is sent as frames of about this many bytes of file data (always at least one file). */
@@ -92,6 +96,7 @@ export const canWrite = (role: Role): boolean => role !== ROLE.reader;
 export const SPACE_KIND = { personal: 'personal', shared: 'shared' } as const;
 export type SpacePurpose = 'ordinary' | 'contact' | 'proposal';
 export type SpaceKind = (typeof SPACE_KIND)[keyof typeof SPACE_KIND];
+const isKind = (x: unknown): x is SpaceKind => typeof x === 'string' && Object.hasOwn(SPACE_KIND, x);
 
 // ── Errors ──────────────────────────────────────────────────────────────────────────────────
 
@@ -153,10 +158,10 @@ export const ok = (body: Record<string, unknown> = {}): Reply => ({ status: 200,
 export const fail = (error: ErrorCode, extra: Record<string, unknown> = {}): Reply => ({ status: HTTP_STATUS[error], body: { error, ...extra } });
 export const FORBIDDEN: Reply = fail(ERROR.forbidden);
 
-// ── Verbs: POST /v1/spaces/{spaceId}/{verb}, a JSON body, a Bearer token ────────────────────
+// ── Verbs: POST /v1/spaces/{spaceId}/{verb}, a JSON body, a Bearer token. `POST /v1/spaces` makes a
+// space and names none ───────────────────────────────────────────────────────────────────────
 
 export const VERB = {
-  create: 'create',
   put: 'put',
   delete: 'delete',
   commit: 'commit',
@@ -297,9 +302,17 @@ export function parseRead(body: unknown): { path: string } | null {
   return isObject(body) && isPath(body.path) ? { path: body.path } : null;
 }
 
-/** A `create` body. The kind is never guessed. */
-export function parseCreate(body: unknown): { kind: SpaceKind } | null {
-  return isObject(body) && onlyFields(body, 'kind') && typeof body.kind === 'string' && Object.hasOwn(SPACE_KIND, body.kind) ? { kind: body.kind as SpaceKind } : null;
+/** The body of `POST /v1/spaces`. */
+export interface CreateSpace {
+  kind: SpaceKind;
+  opId: string;
+}
+
+/** The kind is never guessed. The service mints the id, so a body that names one is refused (§5.5.5). */
+export function parseCreate(body: unknown): CreateSpace | null {
+  if (!isObject(body) || !onlyFields(body, 'kind', 'opId') || !isKind(body.kind)) return null;
+  const opId = opIdOf(body);
+  return opId ? { kind: body.kind, opId } : null;
 }
 
 export function parseSetRole(body: unknown): { uid: string; role: Role } | null {

@@ -1,6 +1,6 @@
 // server.ts — the Node host's listener: `node:http` serving the same routes as the Worker, and
-// `ws` for the feed. A request's body is read whole before it queues, so a space's queue never
-// waits on a client's upload.
+// `ws` for the feed. A request's body is read whole before the call starts, so no
+// object waits on a client's upload.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { notRouted, respond, route } from '../core/http';

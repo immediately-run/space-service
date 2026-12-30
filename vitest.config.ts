@@ -10,6 +10,7 @@ import { defineConfig, type Plugin } from 'vitest/config';
 import { cloudflareTest } from '@cloudflare/vitest-plugin';
 import { build } from 'esbuild';
 import { exportJWK, exportPKCS8, exportSPKI, generateKeyPair } from 'jose';
+import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -33,12 +34,14 @@ export const NODE_ONLY = [
   'test/unit/trust.test.ts',
   'test/unit/costProbe.test.ts',
 ];
+/** And those that only the cloudflare project runs: the promises of the objects themselves. */
+export const WORKERS_ONLY = ['test/unit/objects.test.ts'];
 const INTEGRATION = 'test/integration/**/*.test.ts';
 const UNIT = 'test/unit/**/*.test.ts';
 /** What each project runs, exported for test/unit/hosts.test.ts. */
 export const PROJECTS = {
   cloudflare: { include: [INTEGRATION, UNIT], exclude: [...NODE_ONLY] },
-  local: { include: [INTEGRATION, UNIT], exclude: [] as string[] },
+  local: { include: [INTEGRATION, UNIT], exclude: [...WORKERS_ONLY] },
 };
 
 async function newKey() {
@@ -85,7 +88,7 @@ const bindings = {
 };
 const miniflare = {
   // The drill's key as staging has it. This is no staging configuration, so it must open nothing.
-  bindings: { ...bindings, TOKEN_PUBLIC_KEY_PEM: drill.publicPem },
+  bindings: { ...bindings, TOKEN_PUBLIC_KEY_PEM: drill.publicPem, SPACE_SERVICE_CALL_KEY: randomBytes(32).toString('base64url') },
   serviceBindings: { IDENTITY: { name: 'identity', entrypoint: 'Internal' } },
   workers: [{ name: 'identity', modules: true, script: await identityWorker(), compatibilityDate: '2026-09-01', bindings: { CONFIG: fakeIdentity } }],
 };

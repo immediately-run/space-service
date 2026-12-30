@@ -3,11 +3,16 @@
 // runtime and Node both provide.
 import { ERROR, FEED_SEGMENT, MAX_BODY_BYTES, SPACE_ID, fail, isVerb, type Reply, type Verb } from './protocol';
 
-export type Route = { spaceId: string; verb: Verb } | { spaceId: string; feed: true };
+export type Route = { create: true } | { spaceId: string; verb: Verb } | { spaceId: string; feed: true };
 
-/** `POST /v1/spaces/{spaceId}/{verb}` or `GET /v1/spaces/{spaceId}/feed`; anything else is null. */
+/** `POST /v1/spaces` makes a space. */
+export const SPACES_PATH = '/v1/spaces';
+
+/** That, `POST /v1/spaces/{spaceId}/{verb}` or `GET /v1/spaces/{spaceId}/feed`; anything else is null. */
 export function route(method: string, url: string): Route | null {
-  const m = /^\/v1\/spaces\/([^/]+)\/([^/]+)$/.exec(new URL(url).pathname);
+  const { pathname } = new URL(url);
+  if (pathname === SPACES_PATH) return method === 'POST' ? { create: true } : null;
+  const m = /^\/v1\/spaces\/([^/]+)\/([^/]+)$/.exec(pathname);
   if (!m || !SPACE_ID.test(m[1])) return null;
   if (m[2] === FEED_SEGMENT) return method === 'GET' ? { spaceId: m[1], feed: true } : null;
   return method === 'POST' && isVerb(m[2]) ? { spaceId: m[1], verb: m[2] } : null;

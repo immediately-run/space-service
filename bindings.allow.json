@@ -11,6 +11,14 @@
           {
             "name": "SPACE",
             "class_name": "Space"
+          },
+          {
+            "name": "USER",
+            "class_name": "User"
+          },
+          {
+            "name": "USED_TOKENS",
+            "class_name": "UsedTokens"
           }
         ]
       },
@@ -19,6 +27,13 @@
           "tag": "v1",
           "new_sqlite_classes": [
             "Space"
+          ]
+        },
+        {
+          "tag": "v2",
+          "new_sqlite_classes": [
+            "User",
+            "UsedTokens"
           ]
         }
       ],
@@ -55,6 +70,14 @@
               {
                 "name": "SPACE",
                 "class_name": "Space"
+              },
+              {
+                "name": "USER",
+                "class_name": "User"
+              },
+              {
+                "name": "USED_TOKENS",
+                "class_name": "UsedTokens"
               }
             ]
           }

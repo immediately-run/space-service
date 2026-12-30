@@ -29,7 +29,7 @@ it('a mark from before a restore is gone, after one restore and after a second f
     host = new LocalHost({ dataDir: dir, config: inject('localConfig') });
   };
   try {
-    await verb('create', { kind: 'shared' });
+    await host.core(objectName(TENANT, 's')).create(token, 'shared');
     await verb('put', { path: '/doc', data: 1 });
     await verb('setRole', { uid: 'user:r', role: 'reader' });
     const kept = await send('kept');

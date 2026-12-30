@@ -13,7 +13,7 @@ The space service is specified by `STORE_PORTABILITY_SPEC` §5.5 in `immediately
   wiring.
 - **One suite, both hosts.** Every file in `test/integration/` runs in the `cloudflare` project
   and in the `local` project. `NODE_ONLY` in `vitest.config.ts` may name `test/unit/` files
-  only; `test/unit/hosts.test.ts` fails the run otherwise. Never skip a scenario on one host.
+  only, and so may `WORKERS_ONLY`; `test/unit/hosts.test.ts` fails the run otherwise. Never skip a scenario on one host.
 - **One clock.** The core reads time only through its `clock`; tests replace it. `Date.now()`
   appears in `src/` only in `src/cloudflare/clock.ts` and `src/local/clock.ts`.
 - **One home for the protocol.** Every verb, frame type, error code, close code and limit is in
@@ -28,7 +28,11 @@ The space service is specified by `STORE_PORTABILITY_SPEC` §5.5 in `immediately
   none beside it. The drill's key is trusted only where the issuer is staging's. No key in
   `wrangler.toml`; test keys are made per run in `vitest.config.ts`.
 - **Object names are `<tenant>:<id>`**, built by `src/core/names.ts` and nowhere else.
-- **Migrations are append-only.** A schema change is a new file in `src/migrations/` and a new
-  entry in its `index.ts`.
+- **Every object checks its caller itself.** Any Worker on the account can call it. A call brings the
+  user's token, or a MAC (`src/cloudflare/calls.ts`) if no token proves enough. Never a header or an
+  argument that says a check was made.
+- **An object that nobody created writes nothing**: no schema, no alarm. Only a creation does.
+- **Migrations are append-only.** A schema change is a new file in `src/migrations/` (a user's in
+  `user/`) and a new entry in its `index.ts`.
 - **Test inputs come from the real producer.** Log rows, deltas and snapshots are produced by
   calling the service's verbs; tokens are signed by a real signer.
