@@ -6,13 +6,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, inject, it } from 'vitest';
 import { verbPath } from '../../src/core/http';
+import { objectName, TENANT } from '../../src/core/names';
 import type { Mark, Verb } from '../../src/core/protocol';
 import { LocalHost, spaceFile } from '../../src/local/host';
 import { mint } from '../lib/harness';
 
 it('a mark from before a restore is gone, after one restore and after a second from the same copy', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'space-service-'));
-  const file = join(dir, spaceFile('s'));
+  const file = join(dir, spaceFile(objectName(TENANT, 's')));
   const copy = join(dir, 'copy');
   const token = await mint('user:owner');
   let host = new LocalHost({ dataDir: dir, config: inject('localConfig') });

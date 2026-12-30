@@ -3,9 +3,9 @@
 // things: verified requests, feed-socket events, and the wake-up it asked for.
 //
 // `request`, `alarm`, `opened` and `closed` are synchronous: one call is one turn, with no point
-// at which another request can run. `message` awaits exactly once — the token's signature check
-// — and decides nothing before it; everything after it is one turn too.
-import { live, type Claims } from './auth';
+// at which another request can run. `message` awaits exactly once — the check of the token — and
+// decides nothing before it; everything after it is one turn too.
+import { AUTH_REQUIRED, live, tokenCheck, type Caller, type CheckToken } from './auth';
 import * as channels from './channels';
 import { migrate } from './db';
 import * as feed from './feed';
@@ -59,12 +59,14 @@ export class SpaceCore {
   /** The parts of channels that are switched on, from the configuration. Only a test sets it. */
   channels: ReadonlySet<ChannelPart>;
   private readonly ports: Ports;
+  private readonly check: CheckToken;
 
   constructor(ports: Omit<Ports, 'clock'> & { clock: Clock }) {
     this.clock = ports.clock;
     this.channels = channelParts(ports.config.CHANNELS);
     const core = this;
     this.ports = { ...ports, clock: { now: () => core.clock.now() } };
+    this.check = tokenCheck(this.ports);
     migrate(ports.store);
   }
 
@@ -80,9 +82,9 @@ export class SpaceCore {
    * Authority is decided before the body is looked at, so an ungranted caller learns nothing
    * from how a request is refused.
    */
-  request(verb: Verb, claims: Claims, body: unknown): Reply {
+  request(verb: Verb, claims: Caller, body: unknown): Reply {
     const { store } = this.ports;
-    if (!live(claims, this.clock.now())) return FORBIDDEN;
+    if (!live(claims, this.clock.now())) return AUTH_REQUIRED;
     if (verb === VERB.create) {
       // Anyone may create, so the body comes first and is refused alike whether the id is taken.
       const q = parseCreate(body);
@@ -222,7 +224,7 @@ export class SpaceCore {
 
   /** A text frame from a feed socket. Its hello is accepted from a member, in the role they hold. */
   message(socket: Socket, text: unknown): Promise<void> {
-    return session.message(this.ports, socket, text, (claims, hello) => {
+    return session.message(this.ports, socket, text, this.check, (claims, hello) => {
       const role = members.roleOf(this.ports.store, claims.uid);
       if (role) feed.admit(this.ports, socket, claims, role, hello.sinceSeq);
       return role !== null;

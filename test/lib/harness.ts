@@ -1,7 +1,7 @@
 // harness.ts — what the scenarios share, on either host: real tokens from a real signer, verb
 // calls, and feed sockets whose frames a test reads one at a time.
-import { SignJWT, importJWK } from 'jose';
-import { AUDIENCE, SIGNING_JWK, call, open, withCore } from '#host';
+import { base64url, calculateJwkThumbprint, exportJWK, generateKeyPair, importJWK, SignJWT, type JWK } from 'jose';
+import { AUDIENCE, ISSUER, SIGNING_JWK, call, now, open, withCore } from '#host';
 import { verbPath } from '../../src/core/http';
 import { FRAME, PING_FRAME, helloFrame, parseServerFrame, type ServerFrame, type SpaceKind, type Verb } from '../../src/core/protocol';
 
@@ -14,32 +14,56 @@ export interface RawSocket {
 }
 
 export const newSpaceId = () => `s-${crypto.randomUUID()}`;
-const nowSeconds = () => Math.floor(Date.now() / 1000);
+const nowSeconds = () => Math.floor(now() / 1000);
 
 type SigningKey = Parameters<SignJWT['sign']>[0];
-let runKey: Promise<SigningKey> | undefined;
+interface Signer {
+  kid: string;
+  key: SigningKey;
+}
+
+/** A private JWK as a signer, with the `kid` that identity would give it. */
+export async function signer(jwk: JWK): Promise<Signer> {
+  return { kid: await calculateJwkThumbprint(jwk), key: (await importJWK(jwk, 'ES256')) as SigningKey };
+}
+/** A key that nobody trusts. */
+export const foreignSigner = async (): Promise<Signer> => signer(await exportJWK((await generateKeyPair('ES256', { extractable: true })).privateKey));
+let runSigner: Promise<Signer> | undefined;
+export const runKey = (): Promise<Signer> => (runSigner ??= signer(JSON.parse(SIGNING_JWK) as JWK));
 
 export interface MintOptions {
-  /** Seconds from now; negative for a token already expired. Default 600. */
+  /** Seconds from now; negative for a token already expired. Default 600, the longest there is. */
   expiresIn?: number;
+  issuer?: string;
   audience?: string;
+  tenant?: string;
   /** Sign with this key instead of the run's. */
-  key?: SigningKey;
-  /** Leave `exp` out altogether. */
-  noExp?: boolean;
-  /** Leave `sub` out altogether. */
-  noSub?: boolean;
-  /** Claims beside the ones the platform mints. */
+  by?: Signer;
+  /** Claims that differ from those of a person's token; one that is `undefined` is left out. */
   claims?: Record<string, unknown>;
 }
 
-/** A token as the platform would mint it, signed with the run's key. */
+/** A `jti` or a `sid`. */
+export const tokenId = (): string => base64url.encode(crypto.getRandomValues(new Uint8Array(16)));
+
+/** A token as identity mints it for this service (IDENTITY_SPEC §4.1), signed with the run's key. */
 export async function mint(uid: string, o: MintOptions = {}): Promise<string> {
-  runKey ??= importJWK(JSON.parse(SIGNING_JWK), 'ES256') as Promise<SigningKey>;
-  let jwt = new SignJWT(o.claims ?? {}).setProtectedHeader({ alg: 'ES256' }).setAudience(o.audience ?? AUDIENCE).setIssuedAt(nowSeconds() - 3600);
-  if (!o.noSub) jwt = jwt.setSubject(uid);
-  if (!o.noExp) jwt = jwt.setExpirationTime(nowSeconds() + (o.expiresIn ?? 600));
-  return jwt.sign(o.key ?? (await runKey));
+  const { kid, key } = o.by ?? (await runKey());
+  const exp = nowSeconds() + (o.expiresIn ?? 600);
+  const claims = {
+    iss: o.issuer ?? ISSUER,
+    aud: o.audience ?? AUDIENCE,
+    sub: uid,
+    tenant: o.tenant ?? 'public',
+    iat: Math.min(nowSeconds(), exp - 60),
+    exp,
+    jti: tokenId(),
+    sid: tokenId(),
+    provider: 'github',
+    login: uid,
+    ...o.claims,
+  };
+  return new SignJWT(claims).setProtectedHeader({ alg: 'ES256', typ: 'JWT', kid }).sign(key);
 }
 
 export interface ApiResult {

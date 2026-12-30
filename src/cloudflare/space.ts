@@ -6,11 +6,12 @@
 //
 // Only the SQL storage API is used, never the key-value one.
 import { DurableObject } from 'cloudflare:workers';
-import { forbidden, notRouted, readBody, respond, route } from '../core/http';
+import { notRouted, readBody, respond, route } from '../core/http';
 import type { Attachment, Cursor, Row, Socket, SqlValue, Store } from '../core/ports';
-import { HEARTBEAT_FRAME, PING_FRAME } from '../core/protocol';
+import { FORBIDDEN, HEARTBEAT_FRAME, PING_FRAME } from '../core/protocol';
 import { SpaceCore } from '../core/space';
 import { systemClock } from './clock';
+import { isolateTrust } from './trust';
 
 /** The verified caller, from the Worker to the object. Only the Worker can reach the object. */
 export const UID_HEADER = 'x-space-uid';
@@ -54,6 +55,7 @@ export class Space extends DurableObject<Env> {
         },
       },
       config: env,
+      trust: isolateTrust(env),
     });
   }
 
@@ -68,7 +70,7 @@ export class Space extends DurableObject<Env> {
     }
     const uid = req.headers.get(UID_HEADER);
     const exp = Number(req.headers.get(EXP_HEADER));
-    if (!uid || !Number.isFinite(exp)) return forbidden();
+    if (!uid || !Number.isFinite(exp)) return respond(FORBIDDEN);
     const body = await readBody(req);
     return respond(this.core.request(r.verb, { uid: decodeURIComponent(uid), exp }, body));
   }

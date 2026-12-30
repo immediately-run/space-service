@@ -3,8 +3,8 @@
 // room for each document, and no silent gap for a reader.
 import { expect, it } from 'vitest';
 import { MAX_LOCI, MAX_LOCUS_LENGTH, MAX_MESSAGE_BYTES, PAYLOAD_FORMS, ROOM_READ_LIMIT, type Mark, type RoomMessage } from '../../src/core/protocol';
-import { api, hello, mint, newPrivateSpace, newSpace, newSpaceId, setClock } from '../lib/harness';
-import { withCore } from '#host';
+import { api, hello, mint, newPrivateSpace, newSpace, newSpaceId } from '../lib/harness';
+import { skip, withCore } from '#host';
 
 const DOC = '/boards/plan';
 
@@ -46,7 +46,6 @@ it('S-SS-9: a retry gets the first receipt, however late and whatever became of 
   const loci = ['object:a', 'object:b'];
   const first = await send(r, 'k', 'remove these?', { loci });
   expect(first.status).toBe(200);
-  const now = Date.now();
 
   expect((await send(r, 'k', 'remove these?', { loci })).text).toBe(first.text);
   // An absent field and an empty one are the same content; a different document path is no difference.
@@ -66,8 +65,8 @@ it('S-SS-9: a retry gets the first receipt, however late and whatever became of 
   expect((await send(owner, 'k', 'mine')).body.mark.position).toBe(2);
 
   // Thirty days on; a fresh token, as the caller would have.
-  await setClock(spaceId, now + 30 * 86_400_000);
-  const later = await mint('user:r', { expiresIn: 31 * 86_400 });
+  await skip(30 * 86_400_000);
+  const later = await mint('user:r');
   expect((await send(later, 'k', 'remove these?', { loci })).text).toBe(first.text);
 });
 

@@ -32,6 +32,7 @@
         }
       ],
       "vars": {
+        "TOKEN_ISSUER": "https://immediately.run/_identity",
         "TOKEN_AUDIENCE": "space-service"
       },
       "env": {
@@ -46,7 +47,8 @@
             }
           ],
           "vars": {
-            "TOKEN_AUDIENCE": "space-service-staging"
+            "TOKEN_ISSUER": "https://staging.immediately.run/_identity",
+            "TOKEN_AUDIENCE": "space-service"
           },
           "durable_objects": {
             "bindings": [

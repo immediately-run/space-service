@@ -88,7 +88,9 @@ it('ids that differ only by case are different spaces in different files', async
   expect(spaceFile('ABC')).toBe('_a_b_c.sqlite');
   expect(spaceFile('a_b')).toBe('a__b.sqlite');
   expect(spaceFile('_a')).not.toBe(spaceFile('A'));
-  const names = ['abc', 'ABC', 'aBc', 'a_bc', '_abc', 'A_bc', '__', '_', 'ab_C'].map((id) => spaceFile(id).toLowerCase());
+  // A file name has no colon, which some file systems don't take, and no tenant reaches into another.
+  expect(spaceFile('public:abc')).toBe('public_.abc.sqlite');
+  const names = ['abc', 'ABC', 'aBc', 'a_bc', '_abc', 'A_bc', '__', '_', 'ab_C', 'a:bc', 'ab:c', 'a:_bc', 'a_:bc'].map((id) => spaceFile(id).toLowerCase());
   expect(new Set(names).size).toBe(names.length);
 
   const dir = mkdtempSync(join(tmpdir(), 'space-service-'));

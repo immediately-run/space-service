@@ -1,6 +1,7 @@
 // ports.ts — the platform services the core needs, one small interface each
 // (STORE_PORTABILITY_SPEC §5.5.1). Everything under src/core/ names only these; src/cloudflare/
 // and src/local/ each implement them. Nothing here imports a platform.
+import type { Trust } from './auth';
 import type { Role } from './protocol';
 
 /** A value SQLite stores and returns. */
@@ -34,13 +35,15 @@ export interface Clock {
 /**
  * What the service knows about one feed socket. On Cloudflare it is serialised onto the socket,
  * so it survives hibernation. `uid` is null until the socket's `hello` is accepted; until then
- * `exp` is the deadline for that hello, afterwards the token's expiry.
+ * `exp` is the deadline for that hello, or for its answer, and afterwards the token's expiry.
  */
 export interface Attachment {
   uid: string | null;
   role: Role | null;
   /** Epoch milliseconds at which the socket is closed. */
   exp: number;
+  /** The socket said hello, and its token is being checked. */
+  asked?: true;
   /** The core has closed this socket; a host may still list it until the close completes. */
   closed?: true;
 }
@@ -66,10 +69,15 @@ export interface Scheduler {
 
 /** The instance's settings: Worker vars and secrets on Cloudflare, start-up options locally. */
 export interface Config {
-  /** The SPKI PEM of the ES256 key whose tokens the service accepts. Absent, nothing is. */
-  TOKEN_PUBLIC_KEY_PEM?: string;
+  /** The `iss` a token must carry: staging's identity or production's. Absent, no token is accepted. */
+  TOKEN_ISSUER?: string;
   /** The `aud` a token must carry. Absent, no token is accepted. */
   TOKEN_AUDIENCE?: string;
+  /**
+   * SPKI PEM: on Node, the pinned keys of the issuer. On Cloudflare those come from identity, and
+   * this is the drill's key, trusted on staging only.
+   */
+  TOKEN_PUBLIC_KEY_PEM?: string;
   /** The parts of channels that are on, `read` and `send`, with a comma between. Absent, none is. */
   CHANNELS?: string;
 }
@@ -81,4 +89,5 @@ export interface Ports {
   sockets: Sockets;
   scheduler: Scheduler;
   config: Config;
+  trust: Trust;
 }

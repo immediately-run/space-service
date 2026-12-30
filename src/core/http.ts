@@ -1,7 +1,7 @@
 // http.ts — the service's HTTP surface, shared by both hosts: the routes, the bearer token, the
 // body and the response. It uses only the Fetch API's Request and Response, which the Workers
 // runtime and Node both provide.
-import { ERROR, FEED_SEGMENT, FORBIDDEN, MAX_BODY_BYTES, SPACE_ID, fail, isVerb, type Reply, type Verb } from './protocol';
+import { ERROR, FEED_SEGMENT, MAX_BODY_BYTES, SPACE_ID, fail, isVerb, type Reply, type Verb } from './protocol';
 
 export type Route = { spaceId: string; verb: Verb } | { spaceId: string; feed: true };
 
@@ -51,6 +51,5 @@ export function respond(reply: Reply): Response {
   return new Response(JSON.stringify(reply.body), { status: reply.status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
 }
 
-export const forbidden = (): Response => respond(FORBIDDEN);
 /** A path the service does not have: nothing about any space. */
 export const notRouted = (): Response => respond(fail(ERROR.notFound));

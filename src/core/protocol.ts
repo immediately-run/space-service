@@ -69,8 +69,10 @@ export const SWITCHED_OFF_RETRY_AFTER = 60;
 export const MAX_BODY_BYTES = 32 * 1024 * 1024;
 /** A snapshot is sent as frames of about this many bytes of file data (always at least one file). */
 export const SNAPSHOT_FRAME_BYTES = 900_000;
-/** A socket that has not said an accepted `hello` by then is closed. */
+/** A socket that has said no `hello` by then is closed. */
 export const HELLO_TIMEOUT_MS = 10_000;
+/** One whose `hello` got no answer by then is closed too: the check gives up well before (§5.5.5). */
+export const HELLO_ANSWER_MS = 10_000;
 /** How often the reference client pings; the service answers each with a heartbeat. */
 export const PING_INTERVAL_MS = 20_000;
 /** A feed silent for this long is treated as revoked by its holder (R-STORE-3, fail closed). */
@@ -94,8 +96,10 @@ export type SpaceKind = (typeof SPACE_KIND)[keyof typeof SPACE_KIND];
 // ── Errors ──────────────────────────────────────────────────────────────────────────────────
 
 export const ERROR = {
-  /** Anything ungranted, uniformly: bad token, no membership, deleted or absent space (P7). */
+  /** Anything ungranted, uniformly: a wrong token, no membership, deleted or absent space (P7). */
   forbidden: 'forbidden',
+  /** The token is missing, expired or signed with a key the service doesn't know: get a new one. */
+  authRequired: 'auth-required',
   /** A `basedOn` did not match the path's current `rev`; nothing was written. */
   conflict: 'conflict',
   /** A commit carried more than COMMIT_BOUND changes; nothing was written. */
@@ -116,7 +120,7 @@ export const ERROR = {
   quotaExceeded: 'quotaExceeded',
   /** Somebody can read the channel now whom the sender was not shown; nothing was stored (R-TC-1). */
   audienceChanged: 'audienceChanged',
-  /** This part of channels is switched off here. Carries `retryAfter` in seconds. */
+  /** The token can't be checked now, or this part of channels is switched off here. Carries `retryAfter` in seconds. */
   unavailable: 'unavailable',
   /** The host failed; nothing about the request or the space. */
   internal: 'internal',
@@ -125,6 +129,7 @@ export type ErrorCode = (typeof ERROR)[keyof typeof ERROR];
 
 const HTTP_STATUS: Record<ErrorCode, number> = {
   forbidden: 403,
+  'auth-required': 401,
   conflict: 409,
   boundExceeded: 413,
   invalid: 400,
@@ -639,7 +644,10 @@ export const FRAME = {
   revoked: 'revoked',
   heartbeat: 'heartbeat',
   forbidden: 'forbidden',
+  authRequired: 'auth-required',
+  unavailable: 'unavailable',
 } as const;
+const SERVER_FRAMES: ReadonlySet<unknown> = new Set(Object.values(FRAME).filter((type) => type !== FRAME.hello && type !== FRAME.ping));
 
 /** A file as a snapshot carries it; `data` is the record as the writer sent it. */
 export interface Doc {
@@ -666,12 +674,18 @@ export type ServerFrame =
   | { type: typeof FRAME.access; role: Role; seq: number }
   | { type: typeof FRAME.revoked }
   | { type: typeof FRAME.heartbeat }
-  | { type: typeof FRAME.forbidden };
+  /** The answers to a refused hello. The first is final; after the others, ask again: at once with
+   *  a new token, or after `retryAfter` seconds. */
+  | { type: typeof FRAME.forbidden }
+  | { type: typeof FRAME.authRequired }
+  | { type: typeof FRAME.unavailable; retryAfter: number };
 
 export const PING_FRAME = JSON.stringify({ type: FRAME.ping });
 export const HEARTBEAT_FRAME = JSON.stringify({ type: FRAME.heartbeat });
-/** The one answer to every refused `hello` (P7): identical bytes whatever the reason. */
+/** The one answer to a `hello` the space doesn't admit (P7): identical bytes whatever the reason. */
 export const FORBIDDEN_FRAME = JSON.stringify({ type: FRAME.forbidden });
+export const AUTH_REQUIRED_FRAME = JSON.stringify({ type: FRAME.authRequired });
+export const unavailableFrame = (retryAfter: number): string => JSON.stringify({ type: FRAME.unavailable, retryAfter });
 export const REVOKED_FRAME = JSON.stringify({ type: FRAME.revoked });
 
 export const helloFrame = (token: string, sinceSeq?: number): string => JSON.stringify({ type: FRAME.hello, token, ...(sinceSeq === undefined ? {} : { sinceSeq }) });
@@ -704,8 +718,7 @@ export function parseClientFrame(text: unknown): ClientFrame | null {
 /** A frame from the service, as its client reads it. The service is trusted for shape. */
 export function parseServerFrame(text: unknown): ServerFrame | null {
   const x = parseJson(text);
-  if (!x || typeof x.type !== 'string' || !Object.hasOwn(FRAME, x.type) || x.type === FRAME.hello || x.type === FRAME.ping) return null;
-  return x as unknown as ServerFrame;
+  return x && SERVER_FRAMES.has(x.type) ? (x as unknown as ServerFrame) : null;
 }
 
 /** WebSocket close codes, each with its reason text. */
@@ -720,4 +733,8 @@ export const CLOSE = {
   access: { code: 4409, reason: 'access-changed' },
   /** After the revoked frame. */
   revoked: { code: 4410, reason: 'revoked' },
+  /** After the auth-required frame: reconnect with a new token. */
+  authRequired: { code: 4411, reason: 'auth-required' },
+  /** After the unavailable frame: reconnect later. */
+  unavailable: { code: 4503, reason: 'unavailable' },
 } as const;

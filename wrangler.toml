@@ -4,8 +4,10 @@
 # The top level is what the test suite loads; it has no route and is never deployed. The only
 # deployment is `[env.staging]` (R3-1283). There is no production environment.
 #
-# No key lives in this file. TOKEN_PUBLIC_KEY_PEM is a Worker secret in a deployment and a
-# per-run key in the tests (vitest.config.ts).
+# No key lives in this file. The keys of users' tokens come from identity's Worker over the service
+# binding IDENTITY, which staging gets once that Worker is deployed there (README, "Staging"): a
+# binding to a Worker that doesn't exist fails the deploy. TOKEN_PUBLIC_KEY_PEM is the drill's key, a
+# Worker secret, and trusted only where TOKEN_ISSUER is staging's (src/cloudflare/trust.ts).
 name = "space-service"
 workers_dev = false
 preview_urls = false
@@ -27,6 +29,7 @@ globs = ["**/*.sql"]
 fallthrough = false
 
 [vars]
+TOKEN_ISSUER = "https://immediately.run/_identity"
 TOKEN_AUDIENCE = "space-service"
 
 [env.staging]
@@ -37,7 +40,8 @@ preview_urls = false
 routes = [{ pattern = "space-service-staging.immediately.run/*", zone_name = "immediately.run" }]
 
 [env.staging.vars]
-TOKEN_AUDIENCE = "space-service-staging"
+TOKEN_ISSUER = "https://staging.immediately.run/_identity"
+TOKEN_AUDIENCE = "space-service"
 
 [[env.staging.durable_objects.bindings]]
 name = "SPACE"

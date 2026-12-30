@@ -7,16 +7,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inject } from 'vitest';
 import { feedPath } from '../../src/core/http';
+import { askIdentity } from '../../src/core/identity';
+import { objectName, TENANT } from '../../src/core/names';
 import type { SpaceCore } from '../../src/core/space';
 import { LocalHost } from '../../src/local/host';
 import { serve } from '../../src/local/server';
 import type { RawSocket } from '../lib/harness';
+import { FakeIdentity, type FakeState } from '../lib/identity';
 
 const config = inject('localConfig');
 
 export const HOST = 'local';
+export const ISSUER: string = config.TOKEN_ISSUER;
 export const AUDIENCE: string = config.TOKEN_AUDIENCE;
 export const SIGNING_JWK: string = config.TEST_SIGNING_JWK;
+export const DRILL_JWK: string = config.TEST_DRILL_JWK;
 /** Local only: the run's signing key as PKCS#8 PEM, the form the drill reads. */
 export const SIGNING_PEM: string = config.TEST_SIGNING_PEM;
 
@@ -26,8 +31,24 @@ let host: LocalHost;
 let server: Server;
 let port = 0;
 
+const fake = new FakeIdentity(inject('fakeIdentity'));
+/** Change what the fake identity does or knows. */
+export async function identity(to: Partial<FakeState>): Promise<void> {
+  fake.change(to);
+}
+
+let ahead = 0;
+/** The time as the host reads it. */
+export const now = (): number => Date.now() + ahead;
+/** Move the host's clock on. It never goes back, because a verifier remembers when it last asked. */
+export async function skip(ms: number): Promise<void> {
+  ahead += ms;
+  await identity({ ahead });
+}
+const clock = { now };
+
 async function start(): Promise<void> {
-  host = new LocalHost({ dataDir, config, alarm: 'manual' });
+  host = new LocalHost({ dataDir, config, clock, identity: askIdentity(fake, { own: config.SERVICE_SIGNING_KEY, identity: config.IDENTITY_SERVICE_KEYS }, clock), alarm: 'manual' });
   server = serve(host);
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   port = (server.address() as AddressInfo).port;
@@ -62,8 +83,9 @@ export function open(spaceId: string): Promise<RawSocket> {
 
 /** Run `fn` with a space's core, in its turn in the space's queue. */
 export function withCore<T>(spaceId: string, fn: (core: SpaceCore) => T): Promise<T> {
-  return host.queues.run(spaceId, () => {
-    const core = host.core(spaceId);
+  const name = objectName(TENANT, spaceId);
+  return host.queues.run(name, () => {
+    const core = host.core(name);
     if (!core) throw new Error(`no such space: ${spaceId}`);
     return fn(core);
   });

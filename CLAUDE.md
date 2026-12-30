@@ -20,10 +20,14 @@ The space service is specified by `STORE_PORTABILITY_SPEC` §5.5 in `immediately
   `src/core/protocol.ts`. No other file spells a frame's `type` string.
 - **The space's database is the only authority.** Every decision that grants anything reads the
   space's own tables in the turn that acts on it. Nothing cached, nothing from another store.
-- **Uniform refusal.** Anything ungranted is the same `forbidden`: bad token, no membership,
-  deleted space, absent space. Decide authority before looking at the request body.
-- **Trust only verified tokens, and only the configured key.** No key in `wrangler.toml`; test
-  keys are made per run in `vitest.config.ts`. A token without `exp` is refused.
+- **Uniform refusal.** Anything ungranted is the same `forbidden`: wrong token, no membership,
+  deleted space, absent space. `auth-required` and `unavailable` are decided before anything looks
+  for the space. Decide authority before looking at the request body.
+- **Trust only verified tokens, and only the configured issuer's keys**, from the identity binding
+  or pinned in the configuration. `@immediately-run/edge-auth` makes every check of a token; add
+  none beside it. The drill's key is trusted only where the issuer is staging's. No key in
+  `wrangler.toml`; test keys are made per run in `vitest.config.ts`.
+- **Object names are `<tenant>:<id>`**, built by `src/core/names.ts` and nowhere else.
 - **Migrations are append-only.** A schema change is a new file in `src/migrations/` and a new
   entry in its `index.ts`.
 - **Test inputs come from the real producer.** Log rows, deltas and snapshots are produced by

@@ -1,9 +1,9 @@
 // S-SS-12 — what a bot can do here today: nothing as itself (THREADED_CHAT_SPEC §6, R-TC-10,
-// G-TC-5; IR-333). The service knows people, by uid. A run's credential opens nothing. A token
-// that also names an agent or a run is the person in its `sub`, no less and no more, so one that
-// reached a bot would let it pass for that person.
+// G-TC-5; IR-333). The service knows people, by uid. A run's credential opens nothing, and neither
+// does a token that says anything beside who its person is. A plain one that reached a bot would let
+// it pass for that person.
 //
-// The first two tests are refusals to keep. Those named "no agent identity" record what is
+// The first three tests are refusals to keep. Those named "no agent identity" record what is
 // missing: IR-346 adds typed agents and a check of the run, and changes them.
 import { expect, it } from 'vitest';
 import { CLOSE, FORBIDDEN_FRAME, type RoomMessage } from '../../src/core/protocol';
@@ -34,7 +34,7 @@ it('S-SS-12: a run token, and a signed token that names only an agent, get the f
   await api(spaceId, owner, 'setRole', { uid: runClaims('one').agentId, role: 'writer' });
   const refused = {
     'a run token': RUN_TOKEN,
-    'an agent with no sub': await mint('', { noSub: true, claims: runClaims('one') }),
+    'an agent with no sub': await mint('', { claims: { ...runClaims('one'), sub: undefined } }),
     'a run for another service': await mint('user:w', { audience: 'net-fetch', claims: runClaims('one') }),
   };
   const stranger = await mint('user:stranger');
@@ -54,25 +54,28 @@ it('S-SS-12: a run token, and a signed token that names only an agent, get the f
 it('S-SS-12: only a member of this space is served, whatever the token says of an agent', async () => {
   const { spaceId, roomId, say, messages } = await room();
   // The agent's name as `sub`: signed by the platform, and no member.
-  const outsider = await mint(`agent:${PROGRAM}/one`, { claims: { ...runClaims('one'), role: 'owner', spaceId } });
-  expect((await api(spaceId, outsider, 'roomRead', { roomId })).status).toBe(403);
-  expect((await say(outsider, 'hello')).status).toBe(403);
+  for (const claims of [{}, { ...runClaims('one'), role: 'owner', spaceId }]) {
+    const outsider = await mint(`agent:${PROGRAM}/one`, { claims });
+    expect((await api(spaceId, outsider, 'roomRead', { roomId })).status).toBe(403);
+    expect((await say(outsider, 'hello')).status).toBe(403);
+  }
   expect(await messages()).toHaveLength(1);
 });
 
-it('S-SS-12: no agent identity: a token that also names an agent acts, and is recorded, as the person', async () => {
+it("S-SS-12: a member's token that also names an agent is refused, not taken for the person's", async () => {
   const { say, messages } = await room();
-  // One claim says the run is long over. Nothing reads it.
-  const sent = await say(await mint('user:w', { claims: { ...runClaims('one'), runExpiresAt: 1 } }), 'from a run');
-  expect(sent.status).toBe(200);
-  const written = (await messages())[1];
-  expect(written).toMatchObject({ sender: 'user:w', body: 'from a run' });
-  expect(JSON.stringify(written)).not.toMatch(/agent|run-one|trg_example/);
+  // A claim the service doesn't know may be a restriction, so it doesn't pass over it (IDENTITY_SPEC §6.1).
+  for (const [claim, value] of Object.entries({ ...runClaims('one'), runExpiresAt: 1 })) {
+    const sent = await say(await mint('user:w', { claims: { [claim]: value } }), 'from a run');
+    expect([sent.status, sent.text], claim).toEqual([403, '{"error":"forbidden"}']);
+  }
+  expect(await messages()).toHaveLength(1);
+  expect((await say(await mint('user:w'), 'from the person')).status).toBe(200);
 });
 
 it('S-SS-12: no agent identity: two instances that act for one person are one sender, and share its retry keys', async () => {
   const { say, messages } = await room();
-  const [one, two] = [await mint('user:w', { claims: runClaims('one') }), await mint('user:w', { claims: runClaims('two') })];
+  const [one, two] = [await mint('user:w'), await mint('user:w')];
   const first = await say(one, 'k', 'the answer');
   // The second instance is handed the first one's receipt, and refused a key of its own.
   expect((await say(two, 'k', 'the answer')).text).toBe(first.text);

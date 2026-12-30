@@ -2,7 +2,7 @@
 // on fake timers. The frames it is fed are built by the protocol's own builders.
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { FeedClient, type FeedEvents, type RevokedReason } from '../../src/client/feedClient';
-import { FORBIDDEN_FRAME, HEARTBEAT_FRAME, PING_FRAME, REVOKED_FRAME, accessFrame, deltaFrame, helloFrame, snapshotFrame } from '../../src/core/protocol';
+import { AUTH_REQUIRED_FRAME, FORBIDDEN_FRAME, HEARTBEAT_FRAME, PING_FRAME, REVOKED_FRAME, accessFrame, deltaFrame, helloFrame, snapshotFrame, unavailableFrame } from '../../src/core/protocol';
 
 class FakeSocket {
   static all: FakeSocket[] = [];
@@ -168,4 +168,28 @@ it('revoked and forbidden frames are terminal', async () => {
     expect(revoked).toEqual([reason]);
     expect(FakeSocket.all.at(-1)).toBe(socket);
   }
+});
+
+it('auth-required and unavailable are not terminal: it asks for a token again, or waits as long as it was told', async () => {
+  let minted = 0;
+  const client = new FeedClient({ url: 'ws://x/feed', WebSocket: FakeSocket, clock, token: () => `tok-${++minted}`, events });
+  client.start();
+  const first = await opened();
+  first.frame(AUTH_REQUIRED_FRAME);
+  first.emit('close');
+  await vi.advanceTimersByTimeAsync(250);
+  const second = await opened();
+  expect(second).not.toBe(first);
+  expect(second.sent).toEqual([helloFrame('tok-2')]);
+
+  second.frame(unavailableFrame(7));
+  second.emit('close');
+  await vi.advanceTimersByTimeAsync(6_900);
+  expect(FakeSocket.all).toHaveLength(2);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(FakeSocket.all).toHaveLength(3);
+  expect(revoked).toEqual([]);
+  // Neither says that the feed works, so the holder's authority still runs out.
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(revoked).toEqual(['channel-lost']);
 });

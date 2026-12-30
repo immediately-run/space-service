@@ -1,6 +1,6 @@
 // drill.ts — the R-STORE-2/3 drill against a running space service (STORE_PORTABILITY_SPEC §5.5.7):
 //
-//   npm run drill -- --target <url> --key-file <pem> --members <n> [--writes 200] [--interval-ms 50] [--audience <aud>]
+//   npm run drill -- --target <url> --key-file <pem> --members <n> [--writes 200] [--interval-ms 50] [--audience <aud>] [--issuer <iss>]
 //
 // It prints one DrillReport as JSON on stdout and nothing else there. Wiring only: the scenario
 // is src/drill/scenario.ts, the numbers are src/drill/report.ts. The key file is read, used to
@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { FeedClient } from '../src/client/feedClient';
 import { SpaceClient } from '../src/client/spaceClient';
+import { STAGING_ISSUER } from '../src/core/auth';
 import { DRILL_AUDIENCE, minter } from '../src/drill/mint';
 import { summarize } from '../src/drill/report';
 import { runScenario } from '../src/drill/scenario';
@@ -23,6 +24,7 @@ const { values } = parseArgs({
     writes: { type: 'string', default: '200' },
     'interval-ms': { type: 'string', default: '50' },
     audience: { type: 'string', default: DRILL_AUDIENCE },
+    issuer: { type: 'string', default: STAGING_ISSUER },
   },
 });
 if (!values.target || !values['key-file']) {
@@ -32,7 +34,7 @@ if (!values.target || !values['key-file']) {
 
 const origin = values.target.replace(/\/+$/, '');
 const clock = { now: () => performance.timeOrigin + performance.now() };
-const mint = await minter(readFileSync(values['key-file'], 'utf8'), clock, values.audience);
+const mint = await minter(readFileSync(values['key-file'], 'utf8'), clock, { audience: values.audience, issuer: values.issuer });
 const spaceId = `drill-${randomUUID()}`;
 const feedUrl = new SpaceClient({ origin, spaceId, token: () => '' }).feedUrl;
 

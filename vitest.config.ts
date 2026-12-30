@@ -3,10 +3,12 @@
 // Worker and its Durable Objects; the `local` project runs every integration scenario again
 // against the Node host, plus the tests only Node can run.
 //
-// The token signing key is made here, per run, and exists only in these bindings: wrangler.toml
-// names no key, so no deployment ever trusts a test key.
+// Every key is made here, per run, and exists only in these bindings: wrangler.toml names no key, so
+// no deployment ever trusts a test key. The run's key is identity's: on Cloudflare the service gets it
+// from a fake identity behind the service binding, on Node it is pinned.
 import { defineConfig, type Plugin } from 'vitest/config';
 import { cloudflareTest } from '@cloudflare/vitest-plugin';
+import { build } from 'esbuild';
 import { exportJWK, exportPKCS8, exportSPKI, generateKeyPair } from 'jose';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -28,6 +30,7 @@ export const NODE_ONLY = [
   'test/unit/report.test.ts',
   'test/unit/mint.test.ts',
   'test/unit/stagingUrl.test.ts',
+  'test/unit/trust.test.ts',
   'test/unit/costProbe.test.ts',
 ];
 const INTEGRATION = 'test/integration/**/*.test.ts';
@@ -38,13 +41,22 @@ export const PROJECTS = {
   local: { include: [INTEGRATION, UNIT], exclude: [] as string[] },
 };
 
-async function testKeys() {
+async function newKey() {
   const { publicKey, privateKey } = await generateKeyPair('ES256', { extractable: true });
-  return {
-    TOKEN_PUBLIC_KEY_PEM: await exportSPKI(publicKey),
-    TEST_SIGNING_JWK: JSON.stringify(await exportJWK(privateKey)),
-    TEST_SIGNING_PEM: await exportPKCS8(privateKey),
-  };
+  return { publicPem: await exportSPKI(publicKey), privatePem: await exportPKCS8(privateKey), publicJwk: await exportJWK(publicKey), privateJwk: await exportJWK(privateKey) };
+}
+
+/** The fake identity, bundled as the Worker behind the service binding. */
+async function identityWorker(): Promise<string> {
+  const { outputFiles } = await build({
+    entryPoints: [resolve(import.meta.dirname, 'test/hosts/identityWorker.ts')],
+    bundle: true,
+    format: 'esm',
+    target: 'es2022',
+    external: ['cloudflare:workers'],
+    write: false,
+  });
+  return outputFiles[0].text;
 }
 
 /** Schema migrations load as text, as wrangler's Text rule bundles them. */
@@ -59,16 +71,31 @@ const textModules: Plugin = {
 
 const host = (name: string) => ({ '#host': resolve(import.meta.dirname, `test/hosts/${name}.ts`) });
 
-const keys = await testKeys();
-// Channels are on here and off in every deployment; a scenario switches them off again.
-const bindings = { TOKEN_AUDIENCE: 'space-service-test', CHANNELS: 'read,send', TOKEN_PUBLIC_KEY_PEM: keys.TOKEN_PUBLIC_KEY_PEM, TEST_SIGNING_JWK: keys.TEST_SIGNING_JWK };
+const [users, drill, service, identity] = await Promise.all([newKey(), newKey(), newKey(), newKey()]);
+const fakeIdentity = { users: [users.publicJwk], own: identity.privateJwk, caller: service.publicJwk };
+const bindings = {
+  TOKEN_ISSUER: 'https://immediately.run/_identity',
+  TOKEN_AUDIENCE: 'space-service',
+  // Channels are on here and off in every deployment; a scenario switches them off again.
+  CHANNELS: 'read,send',
+  SERVICE_SIGNING_KEY: JSON.stringify(service.privateJwk),
+  IDENTITY_SERVICE_KEYS: JSON.stringify([identity.publicJwk]),
+  TEST_SIGNING_JWK: JSON.stringify(users.privateJwk),
+  TEST_DRILL_JWK: JSON.stringify(drill.privateJwk),
+};
+const miniflare = {
+  // The drill's key as staging has it. This is no staging configuration, so it must open nothing.
+  bindings: { ...bindings, TOKEN_PUBLIC_KEY_PEM: drill.publicPem },
+  serviceBindings: { IDENTITY: { name: 'identity', entrypoint: 'Internal' } },
+  workers: [{ name: 'identity', modules: true, script: await identityWorker(), compatibilityDate: '2026-09-01', bindings: { CONFIG: fakeIdentity } }],
+};
 
 export default defineConfig({
   test: {
     testTimeout: 30_000,
     projects: [
       {
-        plugins: [cloudflareTest(async () => ({ wrangler: { configPath: './wrangler.toml' }, miniflare: { bindings } }))],
+        plugins: [cloudflareTest(async () => ({ wrangler: { configPath: './wrangler.toml' }, miniflare }))],
         resolve: { alias: host('cloudflare') },
         test: {
           name: 'cloudflare',
@@ -86,7 +113,7 @@ export default defineConfig({
           setupFiles: ['./test/setup.ts'],
           include: PROJECTS.local.include,
           exclude: PROJECTS.local.exclude,
-          provide: { localConfig: { ...bindings, TEST_SIGNING_PEM: keys.TEST_SIGNING_PEM } },
+          provide: { localConfig: { ...bindings, TOKEN_PUBLIC_KEY_PEM: users.publicPem, TEST_SIGNING_PEM: users.privatePem }, fakeIdentity },
         },
       },
     ],

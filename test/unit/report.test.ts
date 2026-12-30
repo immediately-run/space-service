@@ -2,7 +2,7 @@
 // scenario itself, run against the local host over real sockets, with 200 writes. Only the
 // channel-loss feed runs on a faster clock, so its 60 s take a tenth of a second.
 import { expect, it } from 'vitest';
-import { AUDIENCE, SIGNING_PEM, origin } from '#host';
+import { AUDIENCE, ISSUER, SIGNING_PEM, origin } from '#host';
 import { FeedClient } from '../../src/client/feedClient';
 import { SpaceClient } from '../../src/client/spaceClient';
 import { CHANNEL_LOST_MS, FRAME } from '../../src/core/protocol';
@@ -40,7 +40,7 @@ async function drill() {
         lastFrameAt: () => client.lastFrameAt,
       };
     },
-    mint: await minter(SIGNING_PEM, clock, AUDIENCE),
+    mint: await minter(SIGNING_PEM, clock, { audience: AUDIENCE, issuer: ISSUER }),
     clock,
     lossClock,
     sleep: (ms) => new Promise((done) => setTimeout(done, ms)),

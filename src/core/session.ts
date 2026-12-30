@@ -5,9 +5,10 @@
 //
 // Sockets are the host's; what the core knows of each is its attachment. Everything here but
 // `message` is synchronous, so a change and the frames that tell of it are one turn.
-import { live, verifyToken, type Claims } from './auth';
+import { AUTH_REQUIRED, type Refusal } from '@immediately-run/edge-auth';
+import { live, type Caller, type CheckToken } from './auth';
 import type { Attachment, Ports, Socket } from './ports';
-import { CLOSE, FORBIDDEN_FRAME, FRAME, HEARTBEAT_FRAME, HELLO_TIMEOUT_MS, parseClientFrame, type HelloFrame } from './protocol';
+import { AUTH_REQUIRED_FRAME, CLOSE, FORBIDDEN_FRAME, FRAME, HEARTBEAT_FRAME, HELLO_ANSWER_MS, HELLO_TIMEOUT_MS, parseClientFrame, unavailableFrame, type HelloFrame } from './protocol';
 
 export type CloseCode = (typeof CLOSE)[keyof typeof CLOSE];
 /** The attachment of a socket whose hello was accepted. */
@@ -59,11 +60,18 @@ export function opened(ports: Ports, socket: Socket): void {
   reschedule(ports);
 }
 
-/** The one answer to a refused hello. */
-function refuse(ports: Ports, socket: Socket): void {
-  send(socket, FORBIDDEN_FRAME);
-  close(socket, CLOSE.forbidden);
-  reschedule(ports);
+/** The answer to a refused hello, and its close. */
+export function refuse(socket: Socket, why?: Refusal): void {
+  if (why?.error === 'auth-required') {
+    send(socket, AUTH_REQUIRED_FRAME);
+    close(socket, CLOSE.authRequired);
+  } else if (why?.error === 'unavailable') {
+    send(socket, unavailableFrame(why.retryAfter));
+    close(socket, CLOSE.unavailable);
+  } else {
+    send(socket, FORBIDDEN_FRAME);
+    close(socket, CLOSE.forbidden);
+  }
 }
 
 function protocolError(ports: Ports, socket: Socket): void {
@@ -76,26 +84,37 @@ function protocolError(ports: Ports, socket: Socket): void {
  * whether this caller may subscribe, and either sets the socket's attachment, answers and returns
  * true, or returns false having done nothing. It runs in the turn that decides.
  *
- * This awaits exactly once — the token's signature check — and decides nothing before it.
+ * This awaits exactly once — the check of the token — and decides nothing before it.
  */
-export async function message(ports: Ports, socket: Socket, text: unknown, admit: (claims: Claims, hello: HelloFrame) => boolean): Promise<void> {
+export async function message(ports: Ports, socket: Socket, text: unknown, check: CheckToken, admit: (caller: Caller, hello: HelloFrame) => boolean): Promise<void> {
   const frame = parseClientFrame(text);
   if (frame?.type === FRAME.ping) {
     // A host answers pings itself, without waking the core; this is the same answer.
     send(socket, HEARTBEAT_FRAME);
     return;
   }
-  const admitted = socket.get()?.uid != null;
-  if (admitted) return protocolError(ports, socket);
-  if (!frame) return refuse(ports, socket);
+  const before = socket.get();
+  if (!before || before.closed) return;
+  // One hello for each socket: a second is as wrong while the first is being checked.
+  if (isAdmitted(before) || before.asked) return protocolError(ports, socket);
+  if (!frame) {
+    refuse(socket);
+    return reschedule(ports);
+  }
+  // From here the wait for the check counts, not the deadline for a silent socket. The wake-up for
+  // that one still comes, finds nothing due and asks for the next.
+  socket.set({ ...before, asked: true, exp: ports.clock.now() + HELLO_ANSWER_MS });
 
-  const claims = await verifyToken(frame.token, ports.config, ports.clock.now());
+  const checked = await check(frame.token);
 
-  // One turn from here. The socket may have been admitted, or closed, while the check ran.
+  // One turn from here. The socket may have been closed while the check ran.
   const a = socket.get();
   if (!a || a.closed) return;
-  if (isAdmitted(a)) return protocolError(ports, socket);
-  if (!claims || !live(claims, ports.clock.now()) || !admit(claims, frame)) refuse(ports, socket);
+  if (!checked.ok) refuse(socket, checked);
+  else if (!live(checked.claims, ports.clock.now())) refuse(socket, AUTH_REQUIRED);
+  else if (admit(checked.claims, frame)) return;
+  else refuse(socket);
+  reschedule(ports);
 }
 
 /**
