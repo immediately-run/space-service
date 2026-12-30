@@ -1,8 +1,8 @@
 # CLAUDE.md — space-service
 
-The space service is specified by `STORE_PORTABILITY_SPEC` §5.5 in `immediately-run/docs`
-(`content/specs/STORE_PORTABILITY_SPEC.mdx`) and built through that repository's roadmap items
-(project `space-service`). Read the item and the sections it cites before changing anything. See
+The space service is specified by [STORE_PORTABILITY_SPEC](https://github.com/immediately-run/specifications/blob/main/content/specs/STORE_PORTABILITY_SPEC.mdx)
+§5.5. HQ tracks the [space-service project](https://github.com/immediately-run/hq/blob/main/tickets/projects/space-service.mdx).
+Read the item and the sections it cites before changing anything. See
 `README.md` for the layout, the wire contract and the scenario table.
 
 ## Rules
