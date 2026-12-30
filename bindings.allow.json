@@ -11,6 +11,14 @@
           {
             "name": "SPACE",
             "class_name": "Space"
+          },
+          {
+            "name": "USER",
+            "class_name": "User"
+          },
+          {
+            "name": "USED_TOKENS",
+            "class_name": "UsedTokens"
           }
         ]
       },
@@ -19,6 +27,13 @@
           "tag": "v1",
           "new_sqlite_classes": [
             "Space"
+          ]
+        },
+        {
+          "tag": "v2",
+          "new_sqlite_classes": [
+            "User",
+            "UsedTokens"
           ]
         }
       ],
@@ -32,7 +47,11 @@
         }
       ],
       "vars": {
-        "TOKEN_AUDIENCE": "space-service"
+        "TOKEN_ISSUER": "https://immediately.run/_identity",
+        "TOKEN_AUDIENCE": "space-service",
+        "ENVIRONMENT": "test",
+        "CALLER_KEYS": {},
+        "OWNER_KEYS": []
       },
       "env": {
         "staging": {
@@ -46,13 +65,25 @@
             }
           ],
           "vars": {
-            "TOKEN_AUDIENCE": "space-service-staging"
+            "TOKEN_ISSUER": "https://staging.immediately.run/_identity",
+            "TOKEN_AUDIENCE": "space-service",
+            "ENVIRONMENT": "staging",
+            "CALLER_KEYS": {},
+            "OWNER_KEYS": []
           },
           "durable_objects": {
             "bindings": [
               {
                 "name": "SPACE",
                 "class_name": "Space"
+              },
+              {
+                "name": "USER",
+                "class_name": "User"
+              },
+              {
+                "name": "USED_TOKENS",
+                "class_name": "UsedTokens"
               }
             ]
           }

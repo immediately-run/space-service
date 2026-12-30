@@ -2,15 +2,15 @@
 // scenario itself, run against the local host over real sockets, with 200 writes. Only the
 // channel-loss feed runs on a faster clock, so its 60 s take a tenth of a second.
 import { expect, it } from 'vitest';
-import { AUDIENCE, SIGNING_PEM, origin } from '#host';
+import { AUDIENCE, ISSUER, SIGNING_PEM, origin } from '#host';
 import { FeedClient } from '../../src/client/feedClient';
-import { SpaceClient } from '../../src/client/spaceClient';
+import { createSpace, SpaceClient } from '../../src/client/spaceClient';
 import { CHANNEL_LOST_MS, FRAME } from '../../src/core/protocol';
 import { minter } from '../../src/drill/mint';
 import { summarize, quantiles } from '../../src/drill/report';
 import { runScenario } from '../../src/drill/scenario';
 import { stallable } from '../../src/drill/stall';
-import { newSpaceId } from '../lib/harness';
+import { tokenId } from '../lib/harness';
 
 const WRITES = 200;
 const MEMBERS = 3;
@@ -21,14 +21,12 @@ async function drill() {
   const zero = clock.now();
   const lossClock = { now: () => zero + (clock.now() - zero) * SPEED };
   const lossTimers = { set: (fn: () => void, ms: number) => setTimeout(fn, ms / SPEED), clear: (h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>) };
-  const spaceId = newSpaceId();
-  const feedUrl = new SpaceClient({ origin: origin(), spaceId, token: () => '' }).feedUrl;
   return runScenario({
-    spaceId,
-    api: (token) => new SpaceClient({ origin: origin(), spaceId, token }),
-    feed: ({ token, events, loss }) => {
+    createSpace: (token, kind) => createSpace({ origin: origin(), token }, kind, tokenId()),
+    api: (spaceId, token) => new SpaceClient({ origin: origin(), spaceId, token }),
+    feed: ({ spaceId, token, events, loss }) => {
       const sockets = stallable();
-      const client = new FeedClient({ url: feedUrl, WebSocket: sockets.WebSocket, token, events, ...(loss ? { clock: lossClock, timers: lossTimers } : { clock }) });
+      const client = new FeedClient({ url: new SpaceClient({ origin: origin(), spaceId, token }).feedUrl, WebSocket: sockets.WebSocket, token, events, ...(loss ? { clock: lossClock, timers: lossTimers } : { clock }) });
       return {
         start: () => client.start(),
         stop: () => {
@@ -40,7 +38,7 @@ async function drill() {
         lastFrameAt: () => client.lastFrameAt,
       };
     },
-    mint: await minter(SIGNING_PEM, clock, AUDIENCE),
+    mint: await minter(SIGNING_PEM, clock, { audience: AUDIENCE, issuer: ISSUER }),
     clock,
     lossClock,
     sleep: (ms) => new Promise((done) => setTimeout(done, ms)),

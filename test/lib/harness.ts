@@ -1,8 +1,9 @@
 // harness.ts — what the scenarios share, on either host: real tokens from a real signer, verb
 // calls, and feed sockets whose frames a test reads one at a time.
-import { SignJWT, importJWK } from 'jose';
-import { AUDIENCE, SIGNING_JWK, call, open, withCore } from '#host';
-import { verbPath } from '../../src/core/http';
+import { randomId } from '@immediately-run/edge-auth';
+import { base64url, calculateJwkThumbprint, exportJWK, generateKeyPair, importJWK, SignJWT, type JWK } from 'jose';
+import { AUDIENCE, ISSUER, SIGNING_JWK, call, now, open, withCore } from '#host';
+import { SPACES_PATH, verbPath } from '../../src/core/http';
 import { FRAME, PING_FRAME, helloFrame, parseServerFrame, type ServerFrame, type SpaceKind, type Verb } from '../../src/core/protocol';
 
 /** The WebSocket API both hosts' test sockets share. */
@@ -13,34 +14,62 @@ export interface RawSocket {
   addEventListener(type: 'close', listener: (event: { code: number; reason: string }) => void): void;
 }
 
-export const newSpaceId = () => `s-${crypto.randomUUID()}`;
-const nowSeconds = () => Math.floor(Date.now() / 1000);
+/** An id as the service mints them, of no space. */
+export const newSpaceId = randomId;
+const nowSeconds = () => Math.floor(now() / 1000);
 
 type SigningKey = Parameters<SignJWT['sign']>[0];
-let runKey: Promise<SigningKey> | undefined;
+interface Signer {
+  kid: string;
+  key: SigningKey;
+}
+
+/** A private JWK as a signer, with the `kid` that identity would give it. */
+export async function signer(jwk: JWK): Promise<Signer> {
+  return { kid: await calculateJwkThumbprint(jwk), key: (await importJWK(jwk, 'ES256')) as SigningKey };
+}
+/** A key that nobody trusts. */
+export const foreignSigner = async (): Promise<Signer> => signer(await exportJWK((await generateKeyPair('ES256', { extractable: true })).privateKey));
+let runSigner: Promise<Signer> | undefined;
+export const runKey = (): Promise<Signer> => (runSigner ??= signer(JSON.parse(SIGNING_JWK) as JWK));
 
 export interface MintOptions {
-  /** Seconds from now; negative for a token already expired. Default 600. */
+  /** Seconds from now; negative for a token already expired. Default 600, the longest there is. */
   expiresIn?: number;
+  issuer?: string;
   audience?: string;
+  tenant?: string;
   /** Sign with this key instead of the run's. */
-  key?: SigningKey;
-  /** Leave `exp` out altogether. */
-  noExp?: boolean;
-  /** Leave `sub` out altogether. */
-  noSub?: boolean;
-  /** Claims beside the ones the platform mints. */
+  by?: Signer;
+  /** Claims that differ from those of a person's token; one that is `undefined` is left out. */
   claims?: Record<string, unknown>;
 }
 
-/** A token as the platform would mint it, signed with the run's key. */
+/** A `jti` or a `sid`. */
+export const tokenId = (): string => base64url.encode(crypto.getRandomValues(new Uint8Array(16)));
+
+/** A token as identity mints it for this service (IDENTITY_SPEC §4.1), signed with the run's key. */
 export async function mint(uid: string, o: MintOptions = {}): Promise<string> {
-  runKey ??= importJWK(JSON.parse(SIGNING_JWK), 'ES256') as Promise<SigningKey>;
-  let jwt = new SignJWT(o.claims ?? {}).setProtectedHeader({ alg: 'ES256' }).setAudience(o.audience ?? AUDIENCE).setIssuedAt(nowSeconds() - 3600);
-  if (!o.noSub) jwt = jwt.setSubject(uid);
-  if (!o.noExp) jwt = jwt.setExpirationTime(nowSeconds() + (o.expiresIn ?? 600));
-  return jwt.sign(o.key ?? (await runKey));
+  const { kid, key } = o.by ?? (await runKey());
+  const exp = nowSeconds() + (o.expiresIn ?? 600);
+  const claims = {
+    iss: o.issuer ?? ISSUER,
+    aud: o.audience ?? AUDIENCE,
+    sub: uid,
+    tenant: o.tenant ?? 'public',
+    iat: Math.min(nowSeconds(), exp - 60),
+    exp,
+    jti: tokenId(),
+    sid: tokenId(),
+    provider: 'github',
+    login: uid,
+    ...o.claims,
+  };
+  return new SignJWT(claims).setProtectedHeader({ alg: 'ES256', typ: 'JWT', kid }).sign(key);
 }
+
+/** A CI job's token for `uid`, which works once. */
+export const mintCi = (uid: string): Promise<string> => mint(uid, { claims: { ci: true, ci_version: 1, sid: undefined, provider: undefined, login: undefined } });
 
 export interface ApiResult {
   status: number;
@@ -49,11 +78,15 @@ export interface ApiResult {
 }
 
 /** One verb, as its caller. */
-export async function api(spaceId: string, token: string | null, verb: Verb, body: unknown = {}): Promise<ApiResult> {
+export const api = (spaceId: string, token: string | null, verb: Verb, body: unknown = {}): Promise<ApiResult> => post(verbPath(spaceId, verb), token, body);
+/** A creation. */
+export const create = (token: string | null, body: unknown): Promise<ApiResult> => post(SPACES_PATH, token, body);
+
+export async function post(path: string, token: string | null, body: unknown, headers: Record<string, string> = {}): Promise<ApiResult> {
   const res = await call(
-    new Request(`https://space.test${verbPath(spaceId, verb)}`, {
+    new Request(`https://space.test${path}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...(token === null ? {} : { authorization: `Bearer ${token}` }) },
+      headers: { ...headers, 'content-type': 'application/json', ...(token === null ? {} : { authorization: `Bearer ${token}` }) },
       body: JSON.stringify(body),
     }),
   );
@@ -207,10 +240,10 @@ export const newSpace = <const U extends string>(...others: U[]): Promise<NewSpa
 export const newPrivateSpace = <const U extends string>(...others: U[]): Promise<NewSpace<U>> => createSpace('personal', others);
 
 async function createSpace<U extends string>(kind: SpaceKind, others: U[]): Promise<NewSpace<U>> {
-  const spaceId = newSpaceId();
   const owner = await mint('user:owner');
-  const created = await api(spaceId, owner, 'create', { kind });
+  const created = await create(owner, { kind, opId: tokenId() });
   if (created.status !== 200) throw new Error(`create failed: ${created.text}`);
+  const { spaceId } = created.body as { spaceId: string };
   const tokens: Record<string, string> = {};
   for (const name of others) tokens[name] = await mint(`user:${name}`);
   return { spaceId, owner, ...tokens } as NewSpace<U>;

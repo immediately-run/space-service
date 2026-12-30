@@ -2,6 +2,7 @@
 // the core runs unchanged. Transactions nest as savepoints, as the object's `transactionSync`
 // does; integers come back as numbers and blobs as ArrayBuffers, as the object returns them.
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { isEmpty } from '../core/db';
 import type { Cursor, Row, SqlValue, Store } from '../core/ports';
 
 function cursor<T>(rows: T[]): Cursor<T> {
@@ -24,7 +25,7 @@ function fromSqlite(v: unknown): SqlValue {
 export function sqliteStore(db: DatabaseSync): Store {
   const statements = new Map<string, StatementSync>();
   let depth = 0;
-  return {
+  const store: Store = {
     exec<T = Row>(query: string, ...params: unknown[]): Cursor<T> {
       let stmt = statements.get(query);
       if (!stmt) {
@@ -57,7 +58,9 @@ export function sqliteStore(db: DatabaseSync): Store {
         depth--;
       }
     },
+    empty: () => isEmpty(store.exec),
   };
+  return store;
 }
 
 /**
@@ -79,5 +82,13 @@ export function openStore(path: string): { db: DatabaseSync; store: Store } {
       throw e;
     }
   }
+  return { db, store: sqliteStore(db) };
+}
+
+/** A database that every host on one data directory shares: each statement takes the lock and gives it back. */
+export function openSharedStore(path: string): { db: DatabaseSync; store: Store } {
+  const db = new DatabaseSync(path);
+  db.exec('PRAGMA busy_timeout = 1000');
+  db.exec('PRAGMA journal_mode = WAL');
   return { db, store: sqliteStore(db) };
 }

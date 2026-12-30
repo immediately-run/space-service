@@ -2,6 +2,7 @@
 // turn, and from then on the space answers like one that never existed.
 import { expect, it } from 'vitest';
 import { CLOSE, FRAME } from '../../src/core/protocol';
+import { withCore } from '#host';
 import { api, connect, hello, mint, newSpace, newSpaceId } from '../lib/harness';
 
 it('S-SS-3: softDelete sends revoked to every socket, and a new hello is forbidden', async () => {
@@ -36,13 +37,9 @@ it('S-SS-3: softDelete sends revoked to every socket, and a new hello is forbidd
       expect(res.status, verb).toBe(403);
       expect(res.text).toBe((await api(nowhere, token, verb, fields)).text);
     }
-    // A valid creation cannot reuse a tombstone. A malformed one reveals no existence information.
-    expect((await api(spaceId, token, 'create', { kind: 'shared' })).status).toBe(403);
-    const malformed = { path: '/kept', data: 1, uid: 'user:z', role: 'reader', kind: 'shared' };
-    const refused = await api(spaceId, token, 'create', malformed);
-    expect(refused.status).toBe(400);
-    expect(await api(nowhere, token, 'create', malformed)).toEqual(refused);
   }
-  // The id is not reusable by anyone.
-  expect((await api(spaceId, await mint('user:someone-else'), 'create', { kind: 'shared' })).status).toBe(403);
+  // Even a creation that came with proof cannot reuse the id, or bring the space back.
+  expect(await withCore(spaceId, async (core) => core.create(await mint('user:someone-else'), 'shared'))).toMatchObject({ status: 403 });
+  expect(await withCore(spaceId, (core) => core.create(owner, 'shared'))).toMatchObject({ status: 200 });
+  expect((await api(spaceId, owner, 'members')).status).toBe(403);
 });

@@ -1,23 +1,30 @@
 // host.ts — the space service as one Node process (STORE_PORTABILITY_SPEC §5.5.1, §10.1): the
-// same core as the Durable Object, over `node:sqlite`, one database file per space, each space
-// behind its own request queue, with `ws` sockets and a timer as the wake-up.
-import { existsSync, mkdirSync } from 'node:fs';
+// same core as the Durable Objects, over `node:sqlite`, one database file per space and per user, each
+// behind its own queue of turns, with `ws` sockets and a timer as the wake-up.
+import { createHash } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
 import type { WebSocket } from 'ws';
-import { verifyToken } from '../core/auth';
-import { bearer, forbidden, notRouted, readBody, respond, route } from '../core/http';
-import type { Attachment, Clock, Config, Scheduler, Socket } from '../core/ports';
-import { CLOSE, ERROR, FORBIDDEN_FRAME, FRAME, HEARTBEAT_FRAME, HELLO_TIMEOUT_MS, PING_FRAME, VERB, fail, parseClientFrame, parseCreate } from '../core/protocol';
+import type { Liveness } from '@immediately-run/edge-auth';
+import { pemKeys, refusal, tokenCheck, type CheckToken, type Trust } from '../core/auth';
+import { bearer, notRouted, readBody, respond, route, serviceTokens } from '../core/http';
+import { objectName, partsOf, TENANT } from '../core/names';
+import type { Attachment, Clock, Config, Scheduler, Socket, UserPorts } from '../core/ports';
+import { HEARTBEAT_FRAME, PING_FRAME } from '../core/protocol';
+import { serviceCheck, type ServiceCheck } from '../core/service';
 import { SpaceCore } from '../core/space';
+import { UserCore } from '../core/user';
 import { systemClock } from './clock';
+import { MEMORY, Objects, type LazyStore } from './objects';
 import { SpaceQueues } from './queue';
-import { openStore } from './store';
+import { UsedTokens } from './usedTokens';
 
 export interface LocalOptions {
-  /** The directory holding one `<spaceId>.sqlite` per space, or `:memory:` for none (tests). */
+  /** The directory holding one database file for each space, or `:memory:` for none (tests). */
   dataDir: string;
   config: Config;
+  /** Whom to ask about a session and the CI allowlist. Without one, tokens that need it are `unavailable`. */
+  identity?: Liveness | null;
   clock?: Clock;
   /** `timer` wakes each space by the clock; `manual` only records the wake-up (a test ticks it). */
   alarm?: 'timer' | 'manual';
@@ -26,11 +33,15 @@ export interface LocalOptions {
 const MAX_TIMEOUT = 2 ** 31 - 1;
 
 /**
- * A space's file name. Ids differ by case; file names, on some file systems, do not — so each
- * capital (and the escape itself) is written as `_` and its lower-case letter. Injective, and
- * no two ids meet in one file anywhere.
+ * The file of the space `name`, which is `<tenant>:<spaceId>`. Ids differ by case; file names, on
+ * some file systems, do not, and some allow no colon. So each capital (and the escape itself) is
+ * written as `_` and its lower-case letter, and the colon as `_.`. Injective, and no two spaces meet
+ * in one file anywhere.
  */
-export const spaceFile = (spaceId: string): string => `${spaceId.replace(/[A-Z_]/g, (c) => `_${c.toLowerCase()}`)}.sqlite`;
+export const spaceFile = (name: string): string => `${name.replace(/[A-Z_:]/g, (c) => (c === ':' ? '_.' : `_${c.toLowerCase()}`))}.sqlite`;
+
+/** The file of a user's object. A uid can be long and hold any character, so its hash names the file. */
+export const userFile = (name: string): string => `${createHash('sha256').update(name).digest('hex')}.sqlite`;
 
 /** A `ws` socket as the core's Socket; its attachment lives in this process. */
 class LocalSocket implements Socket {
@@ -73,127 +84,110 @@ class TimerScheduler implements Scheduler {
   }
 }
 
-interface OpenSpace {
+interface Space {
   core: SpaceCore;
-  db: DatabaseSync;
   sockets: Set<LocalSocket>;
   scheduler: TimerScheduler;
 }
 
 export class LocalHost {
   readonly queues = new SpaceQueues();
-  private readonly spaces = new Map<string, OpenSpace>();
-  private readonly clock: Clock;
+  private readonly spaces: Objects<Space>;
+  private readonly users: Objects<UserCore>;
+  private readonly usedTokens: UsedTokens;
+  private readonly check: CheckToken;
+  private readonly service: ServiceCheck;
 
-  constructor(private readonly opts: LocalOptions) {
-    this.clock = opts.clock ?? systemClock;
-    if (opts.dataDir !== ':memory:') mkdirSync(opts.dataDir, { recursive: true });
+  constructor(opts: LocalOptions) {
+    const { dataDir, config } = opts;
+    const clock = opts.clock ?? systemClock;
+    const trust: Trust = { keys: pemKeys(config.TOKEN_PUBLIC_KEY_PEM), identity: opts.identity ?? null };
+    this.check = tokenCheck({ config, trust, clock, tenant: TENANT });
+    this.service = serviceCheck({ config, trust, clock, tenant: TENANT });
+    if (dataDir !== MEMORY) mkdirSync(dataDir, { recursive: true });
+    const at = (...file: string[]) => (dataDir === MEMORY ? MEMORY : join(dataDir, ...file));
+    this.usedTokens = new UsedTokens(at('used-tokens.sqlite'), clock);
+
+    const common = (name: string, store: LazyStore) => ({ store, ...partsOf(name)!, clock, config, trust, usedTokens: this.usedTokens, turn: <T>(fn: () => T) => this.queues.run(name, fn) });
+    this.spaces = new Objects(
+      (name) => at(spaceFile(name)),
+      (name, store) => {
+        const sockets = new Set<LocalSocket>();
+        const wake = opts.alarm === 'manual' ? null : () => void this.tick(name).catch((e) => console.error('space-service: wake-up failed', e));
+        const scheduler: TimerScheduler = new TimerScheduler(() => core.clock.now(), wake);
+        const core: SpaceCore = new SpaceCore({ ...common(name, store), sockets: { list: () => [...sockets] }, scheduler, reservations: null, erase: () => store.erase() });
+        return { core, sockets, scheduler };
+      },
+      ({ sockets, scheduler }) => {
+        scheduler.stop();
+        for (const s of sockets) s.close(1001, 'going away');
+        sockets.clear();
+      },
+    );
+    this.users = new Objects(
+      (name) => at('users', userFile(name)),
+      (name, store) => {
+        // One process holds both objects, so the call needs no proof of where it comes from.
+        const makeSpace: UserPorts['makeSpace'] = (space, token, kind) => this.spaces.use(space, ({ core }) => core.create(token, kind));
+        return new UserCore({ ...common(name, store), makeSpace });
+      },
+    );
   }
 
-  /**
-   * The open space, opening its database if it has one. A space that was never created has no
-   * database, and only `create` makes one — so a caller probing ids leaves nothing behind.
-   */
-  private space(spaceId: string, create: boolean): OpenSpace | null {
-    const open = this.spaces.get(spaceId);
-    if (open) return open;
-    const memory = this.opts.dataDir === ':memory:';
-    const path = memory ? ':memory:' : join(this.opts.dataDir, spaceFile(spaceId));
-    if (!create && (memory || !existsSync(path))) return null;
-    const { db, store } = openStore(path);
-    const sockets = new Set<LocalSocket>();
-    const fire = this.opts.alarm === 'manual' ? null : () => void this.queues.run(spaceId, () => made.core.alarm()).catch((e) => console.error('space-service: wake-up failed', e));
-    const scheduler = new TimerScheduler(() => made.core.clock.now(), fire);
-    const made: OpenSpace = {
-      db,
-      sockets,
-      scheduler,
-      core: new SpaceCore({ store, clock: this.clock, sockets: { list: () => [...sockets] }, scheduler, config: this.opts.config }),
-    };
-    this.spaces.set(spaceId, made);
-    return made;
+  /** A space's core, held until the host stops; for tests that drive one directly. */
+  core(name: string): SpaceCore {
+    return this.spaces.hold(name).core;
   }
-
-  /** The core of a space that exists, for tests that drive it directly. */
-  core(spaceId: string): SpaceCore | null {
-    return this.space(spaceId, false)?.core ?? null;
+  /** The same for a user's. */
+  user(name: string): UserCore {
+    return this.users.hold(name);
   }
 
   /** A verb request, answered as the Worker answers it. */
   async handle(req: Request): Promise<Response> {
     const r = route(req.method, req.url);
     if (!r || 'feed' in r) return notRouted();
-    return this.queues.run(r.spaceId, async () => {
-      const claims = await verifyToken(bearer(req), this.opts.config, this.clock.now());
-      if (!claims) return forbidden();
-      const body = await readBody(req);
-      // Refused as the core would, but before a database is made for it.
-      if (r.verb === VERB.create && !parseCreate(body)) return respond(fail(ERROR.invalid));
-      const space = this.space(r.spaceId, r.verb === VERB.create);
-      if (!space) return forbidden();
-      try {
-        return respond(space.core.request(r.verb, claims, body));
-      } finally {
-        this.release(r.spaceId);
-      }
-    });
+    if ('act' in r) {
+      const id = 'uid' in r ? r.uid : r.spaceId;
+      const tokens = serviceTokens(req);
+      const checked = await this.service.tokens(id, { act: r.act, ...tokens });
+      if (!checked.ok) return respond(refusal(checked));
+      const call = { act: r.act, ...tokens, body: await readBody(req) };
+      const name = objectName(TENANT, id);
+      return respond('uid' in r ? await this.users.use(name, (user) => user.serve(call)) : await this.spaces.use(name, ({ core }) => core.serve(call)));
+    }
+    const token = bearer(req);
+    // The object checks it again. Here it keeps a caller without one from opening a database.
+    const checked = await this.check(token);
+    if (!checked.ok) return respond(refusal(checked));
+    const { tenant, uid } = checked.claims;
+    const body = await readBody(req);
+    if ('create' in r) return respond(await this.users.use(objectName(tenant, uid), (user) => user.create(token, body)));
+    return respond(await this.spaces.use(objectName(tenant, r.spaceId), ({ core }) => core.call(r.verb, token, body)));
   }
 
-  /**
-   * Close a space's database once no socket is on it. A space is open while it is being used,
-   * not for the life of the process; a file-backed one reopens on its next request. (An
-   * in-memory space is its only copy, so it stays.)
-   */
-  private release(spaceId: string): void {
-    const space = this.spaces.get(spaceId);
-    if (!space || space.sockets.size || this.opts.dataDir === ':memory:') return;
-    space.scheduler.stop();
-    space.db.close();
-    this.spaces.delete(spaceId);
-  }
-
-  /** A feed socket for `spaceId`, just upgraded. */
+  /** A feed socket for `spaceId`, just upgraded. It holds the space's object until it closes. */
   connect(spaceId: string, ws: WebSocket): void {
-    const socket = new LocalSocket(ws);
-    // A socket on a space that does not exist is answered here exactly as the core answers an
-    // unadmitted socket on one that does (P7): a ping gets its heartbeat, a hello is verified
-    // and then refused, anything else is refused, and silence is closed at the same deadline
-    // with no frame.
-    const refuse = (frame: boolean) => {
-      try {
-        if (frame && ws.readyState === ws.OPEN) ws.send(FORBIDDEN_FRAME);
-        ws.close(CLOSE.forbidden.code, CLOSE.forbidden.reason);
-      } catch {
-        // Gone.
-      }
-    };
-    const absent = async (text: string | null) => {
-      const frame = parseClientFrame(text);
-      if (frame?.type === FRAME.ping) {
-        if (ws.readyState === ws.OPEN) ws.send(HEARTBEAT_FRAME);
-        return;
-      }
-      if (frame?.type === FRAME.hello) await verifyToken(frame.token, this.opts.config, this.clock.now());
-      refuse(true);
-    };
-    /** The socket's space, with the socket registered on it — or null while no such space exists. */
-    let gone = false;
-    const joined = (): OpenSpace | null => {
-      const space = this.space(spaceId, false);
-      if (space && !gone && !space.sockets.has(socket)) {
-        space.sockets.add(socket);
-        space.core.opened(socket);
-      }
-      return space;
-    };
+    const name = objectName(TENANT, spaceId);
     /** The host itself failed (the database would not open): close, saying nothing of the space. */
     const broken = (e: unknown) => {
       console.error('space-service: socket failed', e);
       ws.close(1011, 'internal');
     };
-    const deadline = setTimeout(() => void this.queues.run(spaceId, () => void (joined() ?? refuse(false))).catch(broken), HELLO_TIMEOUT_MS);
-    deadline.unref();
-    void this.queues.run(spaceId, () => void joined()).catch(broken);
+    ws.on('error', () => ws.terminate());
+    let space: Space;
+    try {
+      space = this.spaces.hold(name);
+    } catch (e) {
+      return broken(e);
+    }
+    const { core, sockets } = space;
+    const socket = new LocalSocket(ws);
+    const opened = this.queues.run(name, () => {
+      sockets.add(socket);
+      core.opened(socket);
+    });
+    opened.catch(broken);
 
     ws.on('message', (data, isBinary) => {
       const text = isBinary ? null : data.toString();
@@ -202,39 +196,28 @@ export class LocalHost {
         if (ws.readyState === ws.OPEN) ws.send(HEARTBEAT_FRAME);
         return;
       }
-      void this.queues
-        .run(spaceId, async () => {
-          const space = joined();
-          if (gone) return;
-          if (!space) return absent(text);
-          await space.core.message(socket, text);
-        })
-        .catch(broken);
+      // Not one turn: `message` takes its own, and a hello may wait between them.
+      void opened.then(() => core.message(socket, text)).catch(broken);
     });
     ws.on('close', () => {
-      gone = true;
-      clearTimeout(deadline);
-      void this.queues.run(spaceId, () => {
-        const space = this.spaces.get(spaceId);
-        if (space?.sockets.delete(socket)) space.core.closed();
-        this.release(spaceId);
-      });
+      void this.queues
+        .run(name, () => {
+          if (sockets.delete(socket)) core.closed();
+        })
+        .finally(() => this.spaces.release(name))
+        .catch((e) => console.error('space-service: socket failed', e));
     });
-    ws.on('error', () => ws.terminate());
   }
 
   /** One wake-up now, in its turn. */
-  tick(spaceId: string): Promise<void> {
-    return this.queues.run(spaceId, () => this.space(spaceId, false)?.core.alarm());
+  tick(name: string): Promise<void> {
+    return this.spaces.use(name, ({ core }) => this.queues.run(name, () => core.alarm()));
   }
 
   /** Close every socket and database. */
   stop(): void {
-    for (const space of this.spaces.values()) {
-      space.scheduler.stop();
-      for (const s of space.sockets) s.close(1001, 'going away');
-      space.db.close();
-    }
-    this.spaces.clear();
+    this.spaces.stop();
+    this.users.stop();
+    this.usedTokens.close();
   }
 }

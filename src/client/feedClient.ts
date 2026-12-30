@@ -50,7 +50,8 @@ export interface FeedClientOptions {
   WebSocket: WebSocketConstructor;
   clock: Clock;
   timers?: Timers;
-  /** A currently valid token; called at every (re)connect, so it may refresh. */
+  /** A currently valid token; called at every (re)connect, so it may refresh. One that has expired
+   *  or was refused with `auth-required` must not be handed out again. */
   token: () => Promise<string> | string;
   /** Resume from here instead of asking for a snapshot. */
   sinceSeq?: number;
@@ -81,6 +82,8 @@ export class FeedClient {
   private partial: Doc[] = [];
   /** The current socket's hello was accepted. */
   private admitted = false;
+  /** How long the service asked to wait before the next hello. */
+  private wait = 0;
 
   constructor(private readonly opts: FeedClientOptions) {
     this.timers = opts.timers ?? systemTimers;
@@ -203,7 +206,8 @@ export class FeedClient {
     this.retry = this.timers.set(() => {
       this.retry = undefined;
       if (this.running) void this.connect();
-    }, this.backoff);
+    }, Math.max(this.backoff, this.wait));
+    this.wait = 0;
     this.backoff = Math.min(this.backoff * 2, this.opts.maxBackoffMs ?? 5000);
   }
 
@@ -248,6 +252,12 @@ export class FeedClient {
         return this.fail('revoked');
       case FRAME.forbidden:
         return this.fail('forbidden');
+      case FRAME.authRequired:
+        // The close follows, and the next connect asks for a token again.
+        return;
+      case FRAME.unavailable:
+        this.wait = frame.retryAfter * 1000;
+        return;
       case FRAME.heartbeat:
         return;
     }

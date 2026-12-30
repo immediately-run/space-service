@@ -15,6 +15,8 @@ export const MOVES_BOUND = 50;
 export const FEED_RETENTION = 256;
 export const MAX_PATH_BYTES = 1024;
 export const MAX_OP_ID_LENGTH = 128;
+/** How long an answer is kept for the same request, sent again with its `opId`. */
+export const REPLY_KEPT_MS = 24 * 60 * 60 * 1000;
 export const MAX_UID_LENGTH = 256;
 /** The largest message, as the UTF-8 bytes of its canonical payload (MAILBOXES_SPEC R-MB-10). */
 export const MAX_MESSAGE_BYTES = 16 * 1024;
@@ -65,12 +67,16 @@ export const CHANGE_BOUND = 100;
 export const ROOM_LIST_LIMIT = 50;
 /** What a caller is told to wait, in seconds, when a part of channels is switched off. */
 export const SWITCHED_OFF_RETRY_AFTER = 60;
+/** The same, when another part of the service gave no answer. */
+export const OUTAGE_RETRY_AFTER = 5;
 /** The largest request body either host reads. */
 export const MAX_BODY_BYTES = 32 * 1024 * 1024;
 /** A snapshot is sent as frames of about this many bytes of file data (always at least one file). */
 export const SNAPSHOT_FRAME_BYTES = 900_000;
-/** A socket that has not said an accepted `hello` by then is closed. */
+/** A socket that has said no `hello` by then is closed. */
 export const HELLO_TIMEOUT_MS = 10_000;
+/** One whose `hello` got no answer by then is closed too: the check gives up well before (§5.5.5). */
+export const HELLO_ANSWER_MS = 10_000;
 /** How often the reference client pings; the service answers each with a heartbeat. */
 export const PING_INTERVAL_MS = 20_000;
 /** A feed silent for this long is treated as revoked by its holder (R-STORE-3, fail closed). */
@@ -90,13 +96,19 @@ export const canWrite = (role: Role): boolean => role !== ROLE.reader;
 export const SPACE_KIND = { personal: 'personal', shared: 'shared' } as const;
 export type SpacePurpose = 'ordinary' | 'contact' | 'proposal';
 export type SpaceKind = (typeof SPACE_KIND)[keyof typeof SPACE_KIND];
+const isKind = (x: unknown): x is SpaceKind => typeof x === 'string' && Object.hasOwn(SPACE_KIND, x);
 
 // ── Errors ──────────────────────────────────────────────────────────────────────────────────
 
 export const ERROR = {
-  /** Anything ungranted, uniformly: bad token, no membership, deleted or absent space (P7). */
+  /** Anything ungranted, uniformly: a wrong token, no membership, deleted or absent space (P7). */
   forbidden: 'forbidden',
-  /** A `basedOn` did not match the path's current `rev`; nothing was written. */
+  /** The token is missing, expired or signed with a key the service doesn't know: get a new one. */
+  authRequired: 'auth-required',
+  /**
+   * A `basedOn` did not match the path's current `rev`; nothing was written. To another service: the
+   * space is in no state that allows the verb. Its fields are those of `MoveConflict`.
+   */
   conflict: 'conflict',
   /** A commit carried more than COMMIT_BOUND changes; nothing was written. */
   boundExceeded: 'boundExceeded',
@@ -116,7 +128,7 @@ export const ERROR = {
   quotaExceeded: 'quotaExceeded',
   /** Somebody can read the channel now whom the sender was not shown; nothing was stored (R-TC-1). */
   audienceChanged: 'audienceChanged',
-  /** This part of channels is switched off here. Carries `retryAfter` in seconds. */
+  /** The token can't be checked now, or this part of channels is switched off here. Carries `retryAfter` in seconds. */
   unavailable: 'unavailable',
   /** The host failed; nothing about the request or the space. */
   internal: 'internal',
@@ -125,6 +137,7 @@ export type ErrorCode = (typeof ERROR)[keyof typeof ERROR];
 
 const HTTP_STATUS: Record<ErrorCode, number> = {
   forbidden: 403,
+  'auth-required': 401,
   conflict: 409,
   boundExceeded: 413,
   invalid: 400,
@@ -148,10 +161,10 @@ export const ok = (body: Record<string, unknown> = {}): Reply => ({ status: 200,
 export const fail = (error: ErrorCode, extra: Record<string, unknown> = {}): Reply => ({ status: HTTP_STATUS[error], body: { error, ...extra } });
 export const FORBIDDEN: Reply = fail(ERROR.forbidden);
 
-// ── Verbs: POST /v1/spaces/{spaceId}/{verb}, a JSON body, a Bearer token ────────────────────
+// ── Verbs: POST /v1/spaces/{spaceId}/{verb}, a JSON body, a Bearer token. `POST /v1/spaces` makes a
+// space and names none ───────────────────────────────────────────────────────────────────────
 
 export const VERB = {
-  create: 'create',
   put: 'put',
   delete: 'delete',
   commit: 'commit',
@@ -180,6 +193,48 @@ export const isVerb = (x: string): x is Verb => Object.hasOwn(VERB, x);
 /** GET /v1/spaces/{spaceId}/feed with `Upgrade: websocket`. */
 export const FEED_SEGMENT = 'feed';
 export const SPACE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+// ── Service verbs: POST /v1/service/spaces/{spaceId}/{act} or /v1/service/users/{uid}/{act}, called by
+// another service with a token of its own (IDENTITY_SPEC §5.2) ───────────────────────────────
+
+/** The verbs on a space. */
+const SPACE_ACT = {
+  // The importer's, for a space that moves here from another store (§5.5.3).
+  import: 'import',
+  activate: 'activate',
+  confirmMoved: 'confirmMoved',
+  abort: 'abort',
+  export: 'export',
+  setLatch: 'setLatch',
+  roleOf: 'roleOf',
+} as const;
+/** Those on a user's object, which is never absent. */
+const USER_ACT = {
+  create: 'create',
+  setCounters: 'setCounters',
+} as const;
+export const ACT = { ...SPACE_ACT, ...USER_ACT } as const;
+export type SpaceAct = keyof typeof SPACE_ACT;
+export type UserAct = keyof typeof USER_ACT;
+export type Act = SpaceAct | UserAct;
+export const isSpaceAct = (x: string): x is SpaceAct => Object.hasOwn(SPACE_ACT, x);
+export const isUserAct = (x: string): x is UserAct => Object.hasOwn(USER_ACT, x);
+
+/** What a space can be. An `aborting` one is on its way to being none. */
+export type SpaceState = 'importing' | 'aborting' | 'active' | 'tombstoned';
+
+/** Why a service verb can't be carried out. */
+export interface MoveConflict {
+  /** The space's state; absent if there is no space. */
+  state?: SpaceState;
+  /** The space holds another try at the move, or was made here. */
+  anotherTry?: true;
+  /** The try was aborted, or its keys have been handed over. */
+  finished?: true;
+  /** Files whose blobs aren't reserved for this try, or weren't stored whole. */
+  paths?: string[];
+}
+export const conflict = (why: MoveConflict): Reply => fail(ERROR.conflict, { ...why });
 
 export const OP = { put: 'put', delete: 'delete' } as const;
 export type Op = (typeof OP)[keyof typeof OP];
@@ -292,9 +347,76 @@ export function parseRead(body: unknown): { path: string } | null {
   return isObject(body) && isPath(body.path) ? { path: body.path } : null;
 }
 
-/** A `create` body. The kind is never guessed. */
-export function parseCreate(body: unknown): { kind: SpaceKind } | null {
-  return isObject(body) && onlyFields(body, 'kind') && typeof body.kind === 'string' && Object.hasOwn(SPACE_KIND, body.kind) ? { kind: body.kind as SpaceKind } : null;
+/** The body of `POST /v1/spaces`. */
+export interface CreateSpace {
+  kind: SpaceKind;
+  opId: string;
+}
+
+/** The kind is never guessed. The service mints the id, so a body that names one is refused (§5.5.5). */
+export function parseCreate(body: unknown): CreateSpace | null {
+  if (!isObject(body) || !onlyFields(body, 'kind', 'opId') || !isKind(body.kind)) return null;
+  const opId = opIdOf(body);
+  return opId ? { kind: body.kind, opId } : null;
+}
+
+/** A blob as a file's record names it. */
+export interface BlobRef {
+  key: string;
+  sha256: string;
+  size: number;
+}
+
+/** The blob that a record names: null for a record without one, `unknown` for one that isn't of this service. */
+export function blobOf(data: unknown): BlobRef | 'unknown' | null {
+  const ref = isObject(data) ? data.blobRef : undefined;
+  if (ref === undefined || ref === null) return null;
+  return isObject(ref) && typeof ref.key === 'string' && typeof ref.sha256 === 'string' && isSeq(ref.size) ? { key: ref.key, sha256: ref.sha256, size: ref.size } : 'unknown';
+}
+
+/** What of a space one call of `import` brings. The first call of a try brings `space`. */
+export interface Import {
+  import: string;
+  space?: { owner: string; kind: SpaceKind; deleted: boolean };
+  members: { uid: string; role: Role }[];
+  files: { path: string; data: string; rev: number; blob: BlobRef | 'unknown' | null }[];
+}
+
+const isImportId = (x: unknown): x is string => isToken(x, 128);
+
+export function parseImport(sent: unknown): Import | null {
+  if (!isObject(sent) || !onlyFields(sent, 'import', 'space', 'members', 'files') || !isImportId(sent.import)) return null;
+  const { space, members = [], files = [] } = sent;
+  if (space !== undefined && !(isObject(space) && onlyFields(space, 'owner', 'kind', 'deleted') && isUid(space.owner) && isKind(space.kind) && typeof space.deleted === 'boolean')) return null;
+  if (!Array.isArray(members) || !Array.isArray(files) || files.length > COMMIT_BOUND) return null;
+  if (!members.every((m) => isObject(m) && onlyFields(m, 'uid', 'role') && isUid(m.uid) && isRole(m.role))) return null;
+  const out: Import = { import: sent.import, ...(space ? { space: space as unknown as Import['space'] } : {}), members: members as Import['members'], files: [] };
+  for (const f of files as unknown[]) {
+    if (!isObject(f) || !onlyFields(f, 'path', 'data', 'rev') || !isSeq(f.rev) || f.rev === 0) return null;
+    const change = parseChange(f, OP.put);
+    if (change?.op !== OP.put) return null;
+    out.files.push({ path: change.path, data: change.data, rev: f.rev, blob: blobOf(f.data) });
+  }
+  return out;
+}
+
+/** What `activate`, `confirmMoved` and `abort` are sent: which try they mean. */
+export function parseTry(sent: unknown): { import: string } | null {
+  return isObject(sent) && onlyFields(sent, 'import') && isImportId(sent.import) ? { import: sent.import } : null;
+}
+
+/** What `export` is sent: the path after which the page of files begins. */
+export function parseExport(sent: unknown): { after: string } | null {
+  if (!isObject(sent) || !onlyFields(sent, 'after')) return null;
+  const { after = '' } = sent;
+  return after === '' || isPath(after) ? { after } : null;
+}
+
+/** The spaces that a user created on the store they move from. */
+export function parseCounters(sent: unknown): { spaceId: string; createdAt: number }[] | null {
+  if (!isObject(sent) || !onlyFields(sent, 'spaces') || !Array.isArray(sent.spaces)) return null;
+  const good = sent.spaces.every((s) => isObject(s) && onlyFields(s, 'spaceId', 'createdAt') && typeof s.spaceId === 'string' && SPACE_ID.test(s.spaceId) && isSeq(s.createdAt));
+  return good ? (sent.spaces as { spaceId: string; createdAt: number }[]) : null;
 }
 
 export function parseSetRole(body: unknown): { uid: string; role: Role } | null {
@@ -639,7 +761,10 @@ export const FRAME = {
   revoked: 'revoked',
   heartbeat: 'heartbeat',
   forbidden: 'forbidden',
+  authRequired: 'auth-required',
+  unavailable: 'unavailable',
 } as const;
+const SERVER_FRAMES: ReadonlySet<unknown> = new Set(Object.values(FRAME).filter((type) => type !== FRAME.hello && type !== FRAME.ping));
 
 /** A file as a snapshot carries it; `data` is the record as the writer sent it. */
 export interface Doc {
@@ -666,12 +791,18 @@ export type ServerFrame =
   | { type: typeof FRAME.access; role: Role; seq: number }
   | { type: typeof FRAME.revoked }
   | { type: typeof FRAME.heartbeat }
-  | { type: typeof FRAME.forbidden };
+  /** The answers to a refused hello. The first is final; after the others, ask again: at once with
+   *  a new token, or after `retryAfter` seconds. */
+  | { type: typeof FRAME.forbidden }
+  | { type: typeof FRAME.authRequired }
+  | { type: typeof FRAME.unavailable; retryAfter: number };
 
 export const PING_FRAME = JSON.stringify({ type: FRAME.ping });
 export const HEARTBEAT_FRAME = JSON.stringify({ type: FRAME.heartbeat });
-/** The one answer to every refused `hello` (P7): identical bytes whatever the reason. */
+/** The one answer to a `hello` the space doesn't admit (P7): identical bytes whatever the reason. */
 export const FORBIDDEN_FRAME = JSON.stringify({ type: FRAME.forbidden });
+export const AUTH_REQUIRED_FRAME = JSON.stringify({ type: FRAME.authRequired });
+export const unavailableFrame = (retryAfter: number): string => JSON.stringify({ type: FRAME.unavailable, retryAfter });
 export const REVOKED_FRAME = JSON.stringify({ type: FRAME.revoked });
 
 export const helloFrame = (token: string, sinceSeq?: number): string => JSON.stringify({ type: FRAME.hello, token, ...(sinceSeq === undefined ? {} : { sinceSeq }) });
@@ -704,8 +835,7 @@ export function parseClientFrame(text: unknown): ClientFrame | null {
 /** A frame from the service, as its client reads it. The service is trusted for shape. */
 export function parseServerFrame(text: unknown): ServerFrame | null {
   const x = parseJson(text);
-  if (!x || typeof x.type !== 'string' || !Object.hasOwn(FRAME, x.type) || x.type === FRAME.hello || x.type === FRAME.ping) return null;
-  return x as unknown as ServerFrame;
+  return x && SERVER_FRAMES.has(x.type) ? (x as unknown as ServerFrame) : null;
 }
 
 /** WebSocket close codes, each with its reason text. */
@@ -720,4 +850,8 @@ export const CLOSE = {
   access: { code: 4409, reason: 'access-changed' },
   /** After the revoked frame. */
   revoked: { code: 4410, reason: 'revoked' },
+  /** After the auth-required frame: reconnect with a new token. */
+  authRequired: { code: 4411, reason: 'auth-required' },
+  /** After the unavailable frame: reconnect later. */
+  unavailable: { code: 4503, reason: 'unavailable' },
 } as const;

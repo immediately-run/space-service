@@ -1,6 +1,6 @@
 // spaceClient.ts — the verbs of the wire contract (STORE_PORTABILITY_SPEC §5.5.3) over HTTP, for
 // one space and one token holder. Runtime-neutral: it uses `fetch`.
-import { feedPath, verbPath } from '../core/http';
+import { feedPath, SPACES_PATH, verbPath } from '../core/http';
 import { ERROR, OP, VERB, type ArchivedComments, type Ceiling, type ChannelChange, type ChannelRow, type ErrorCode, type Mark, type Move, type Right, type Role, type RoomLimits, type RoomMessage, type SpaceKind, type Verb, type Who } from '../core/protocol';
 
 /** What an error may carry besides its code; each code's own fields are in protocol.ts. */
@@ -63,13 +63,34 @@ export interface OwnDecline {
   revision: number;
 }
 
-export interface SpaceClientOptions {
+export interface ServiceOptions {
   /** `http(s)://host[:port]` of the service. */
   origin: string;
-  spaceId: string;
   token: () => Promise<string> | string;
   fetch?: (input: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ status: number; json(): Promise<unknown> }>;
 }
+export interface SpaceClientOptions extends ServiceOptions {
+  spaceId: string;
+}
+
+async function post<T>(opts: ServiceOptions, path: string, body: unknown): Promise<Result<T>> {
+  const send = opts.fetch ?? ((input, init) => fetch(input, init));
+  const res = await send(opts.origin + path, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${await opts.token()}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const out = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  if (res.status === 200 && out) return { ok: true, ...(out as T) };
+  const { error, ...detail } = out ?? {};
+  return { ...(detail as ErrorDetail), ok: false, error: (error as ErrorCode | undefined) ?? ERROR.invalid };
+}
+
+/**
+ * Create a space. The service gives it its id. Ask again with the same `opId`, for up to a day, until
+ * an answer comes: one space is made.
+ */
+export const createSpace = (opts: ServiceOptions, kind: SpaceKind, opId: string) => post<{ spaceId: string; seq: number }>(opts, SPACES_PATH, { kind, opId });
 
 export class SpaceClient {
   constructor(private readonly opts: SpaceClientOptions) {}
@@ -79,20 +100,10 @@ export class SpaceClient {
     return this.opts.origin.replace(/^http/, 'ws') + feedPath(this.opts.spaceId);
   }
 
-  private async call<T>(verb: Verb, body: unknown = {}): Promise<Result<T>> {
-    const send = this.opts.fetch ?? ((input, init) => fetch(input, init));
-    const res = await send(this.opts.origin + verbPath(this.opts.spaceId, verb), {
-      method: 'POST',
-      headers: { authorization: `Bearer ${await this.opts.token()}`, 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const out = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-    if (res.status === 200 && out) return { ok: true, ...(out as T) };
-    const { error, ...detail } = out ?? {};
-    return { ...(detail as ErrorDetail), ok: false, error: (error as ErrorCode | undefined) ?? ERROR.invalid };
+  private call<T>(verb: Verb, body: unknown = {}): Promise<Result<T>> {
+    return post(this.opts, verbPath(this.opts.spaceId, verb), body);
   }
 
-  create = (kind: SpaceKind) => this.call<{ seq: number }>(VERB.create, { kind });
   put = (path: string, data: unknown, o: WriteOptions = {}) => this.call<{ seq: number; rev: number }>(VERB.put, { path, data, ...o });
   delete = (path: string, o: WriteOptions = {}) => this.call<{ seq: number }>(VERB.delete, { path, ...o });
   /**

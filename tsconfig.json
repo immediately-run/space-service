@@ -19,9 +19,11 @@
     "src/modules.d.ts",
     "src/env.d.ts",
     "test/hosts/cloudflare.ts",
+    "test/hosts/identityWorker.ts",
     "test/lib",
     "test/setup.ts",
     "test/integration",
+    "test/unit/objects.test.ts",
     "test/unit/protocol.test.ts",
     "test/unit/session.test.ts"
   ]

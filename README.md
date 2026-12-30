@@ -3,9 +3,9 @@
 Shared spaces on per-space SQLite: **one core, two hosts**.
 
 - **Hosted:** a Cloudflare Worker that verifies the token and routes, and one SQLite-backed
-  Durable Object per space.
-- **Self-hosted:** one Node process with `node:sqlite`, one database file per space, and a
-  per-space request queue that reproduces the Durable Object's input gate.
+  Durable Object per space and per user.
+- **Self-hosted:** one Node process with `node:sqlite`, one database file per space and per user, and
+  a queue of turns for each, which reproduces the Durable Object's input gate.
 
 Both run the same runtime-neutral core, unmodified, and **the same conformance suite runs against
 both on every change**. That is the condition the design rests on: it is what keeps the hosted
@@ -14,8 +14,8 @@ runtime from becoming a lock-in.
 The design is `STORE_PORTABILITY_SPEC` §5.5 in `immediately-run/docs`. This repository is the
 first slice of it (roadmap items R3-1282 and R3-1283): files with the `rev` compare-and-set and the atomic
 commit, roles, Private and Shared spaces, the soft-delete tombstone, the `seq` change feed with
-resume, the revocation push, and token verification. Invitations, quotas, blobs, the per-user
-index objects and the browser host's adapter are later items. It also holds the drill that
+resume, the revocation push, token verification, and the user object that creates spaces.
+Invitations, quotas, blobs, the per-user lists and the browser host's adapter are later items. It also holds the drill that
 measures the design on both hosts.
 
 ## Layout
@@ -24,7 +24,10 @@ measures the design on both hosts.
 src/core/         runtime-neutral: the whole service
   ports.ts          Store, Clock, Sockets, Scheduler, Config — all a host provides
   protocol.ts       the wire contract: verbs, frames, errors, close codes, limits
-  auth.ts           the token verifier (ES256, audience-bound, exp required)
+  auth.ts           a user's token: what the service configures of the shared verifier, and keeps of its answer
+  identity.ts       the port to identity, for what only it can say of a token
+  names.ts          the name of every object, `<tenant>:<id>`
+  call.ts           the steps of every call that brings a token: check, admit, use up, carry out
   files.ts          file records, the rev CAS, the atomic commit, the change log
   members.ts        roles, Private and Shared, the tombstone
   rights.ts         what a member may do in a room: the one place that decides it
@@ -32,17 +35,18 @@ src/core/         runtime-neutral: the whole service
   channels.ts       channels: making and managing one, its readers, one's own no
   session.ts        any socket: hello and its deadline, token expiry, pings, closes, who gets a frame
   feed.ts           a space's feed on top of it: resume / snapshot, deltas, the revocation push
-  space.ts          SpaceCore: one space; what both hosts instantiate
+  space.ts          SpaceCore: one space, or an id that has none; what both hosts instantiate
+  user.ts           UserCore: one user; mints the ids of the spaces they create
   http.ts           routes, bearer token, body, response (Fetch API only)
-src/cloudflare/   the Worker and the `Space` Durable Object — wiring
-src/local/        the Node host: node:sqlite store, per-space queues, http + ws server — wiring
-src/client/       the reference client: FeedClient (the feed) and SpaceClient (the verbs)
+src/cloudflare/   the Worker, the `Space`, `User` and `UsedTokens` Durable Objects, and the MAC between them — wiring
+src/local/        the Node host: node:sqlite stores, live objects, queues, http + ws server — wiring
+src/client/       the reference client: FeedClient (the feed), createSpace and SpaceClient (the verbs)
 src/drill/        the R-STORE-2/3 drill: scenario (pure), report (pure), token minter, stall helper
-src/migrations/   the schema, append-only
+src/migrations/   the schemas of a space and, in `user/`, of a user, append-only
 scripts/          drill CLI, staging-url, cost probe, drill summary, the TypeScript runner
 test/integration/ the conformance suite — every file runs on both hosts
 test/hosts/       the two hosts the suite runs against
-test/unit/        unit tests; the ones that need Node are listed in vitest.config.ts
+test/unit/        unit tests; the ones that one host alone can run are listed in vitest.config.ts
 ```
 
 ## Running it
@@ -58,25 +62,65 @@ npm run typecheck
 To start the Node host:
 
 ```
-npm start -- --data-dir ./data --public-key-file ./platform.pub.pem --audience my-space-service
+npm start -- --data-dir ./data --public-key-file ./issuer.pub.pem --issuer https://immediately.run/_identity --audience space-service
 ```
 
-It listens on `127.0.0.1:8787` (`--host`, `--port`) and trusts exactly one key: the SPKI PEM in
-`--public-key-file`. Each space is one file, `<data-dir>/<spaceId>.sqlite`, held exclusively by
-the process. Channels are off unless `--channels read,send` names the parts to switch on; on
+It listens on `127.0.0.1:8787` (`--host`, `--port`) and trusts the keys in `--public-key-file` and no
+other: up to three SPKI PEM blocks, so that a new key can be pinned before the old one goes. Without
+`--issuer` it takes staging's tokens, as the drill makes them. Each space is one file in the data
+directory, `public_.<spaceId>.sqlite`, held exclusively by the process. Files from before the tenant
+was part of the name are not found. `users/` holds a file for each user who created a space, named by
+the SHA-256 of `<tenant>:<uid>`, and `used-tokens.sqlite` the tokens that work once and were used.
+Channels are off unless `--channels read,send` names the parts to switch on; on
 Cloudflare the variable `CHANNELS` does the same.
+
+### The vendored package
+
+`@immediately-run/edge-auth`, the one verifier of our tokens, is not on npm yet. `vendor/` holds its
+tarball, built from `immediately-run/identity`, and `package.json` names that file. IR-32 publishes the
+package. Then the dependency becomes a version, and `vendor/` goes.
 
 ## The wire contract
 
-The browser host is the only client. Every request carries a **platform-minted, audience-bound
-ES256 token** (`sub` is the uid, `aud` is the service's configured audience, `exp` is required).
-It is never the identity provider's ID token.
+The browser host is the only client. Every request carries the **user's access token for this
+service**, which identity mints (`IDENTITY_SPEC` §4.1): ES256, `aud` is `space-service` in every
+environment, `iss` tells staging from production, `tenant` is `public`, and it lasts ten minutes. It
+is never the identity provider's ID token. `@immediately-run/edge-auth` checks it, on both hosts:
+
+- **The keys** come from identity's Worker over the service binding `IDENTITY` on Cloudflare, and are
+  pinned on the Node host. Never from a URL or from the token.
+- **The set of claims is closed.** A token with a claim the service doesn't know is refused, because
+  the claim could be a restriction.
+- **For a command line's or CI's token the service asks identity** whether the session is still open,
+  or how old the CI allowlist may be. The Node host has no way to ask yet, so there such a token is
+  `unavailable`.
+- **A CI token works once**, in the whole service. The object that carries out the call uses it up, once
+  it has admitted the caller: a `forbidden` that an absent space gives too leaves the token usable.
+  When the store of used tokens gives no answer, the call is `unavailable` and changes nothing.
+- **No check waits longer than five seconds**, all waits of one call together.
+
+What a refused token gets doesn't depend on the space, so it is the same for an id that names none:
+
+| The token | Verb | Feed |
+|---|---|---|
+| missing, expired, or signed with a key the service doesn't know | `auth-required` | `auth-required`, close 4411 |
+| can't be checked: the keys or identity can't be reached | `unavailable` | `unavailable`, close 4503 |
+| wrong in any other way | `forbidden` | `forbidden`, close 4403 |
+
+### Creating a space — `POST /v1/spaces`, `{ kind: 'personal' | 'shared', opId }`
+
+The answer is `{ spaceId, seq: 0 }`, for any token holder, who becomes the anchor owner. **The service
+mints the id**: 128 random bits, base64url. A body that names one is `invalid`, or the first caller to
+name an id would own it, also that of a space which is still to be imported.
+
+`opId` is required, up to `MAX_OP_ID_LENGTH` (128) characters. The same request with the same `opId` gets the same
+answer for 24 hours and makes one space, also if the service stopped in between, so after `unavailable`
+or no answer at all, send it again. With another `kind` it is `invalid`.
 
 ### Verbs — `POST /v1/spaces/{spaceId}/{verb}`, JSON body, `Authorization: Bearer <token>`
 
 | Verb | Body | Answer | Who |
 |---|---|---|---|
-| `create` | `{ kind: 'personal' \| 'shared' }` | `{ seq: 0 }` | any token holder; becomes the anchor owner |
 | `put` | `{ path, data, basedOn?, opId? }` | `{ seq, rev }` | owner, writer |
 | `delete` | `{ path, basedOn?, opId? }` | `{ seq }` | owner, writer |
 | `commit` | `{ changes: [{ op: 'put' \| 'delete', path, data?, basedOn? }], opId?, moves? }` | `{ seq, unmoved? }` | owner, writer |
@@ -109,7 +153,7 @@ It is never the identity provider's ID token.
   most once. A rename is `commit [delete old, put new]`, with `moves` for the comments to follow.
 - Every committed changeset takes exactly one `seq`. A file's `rev` is the `seq` of the commit
   that wrote it, so a `rev` is never reused on a path, even across a delete. Treat it as opaque.
-- `kind` is `personal` (Private: the anchor owner alone) or `shared`. `create` must say which.
+- `kind` is `personal` (Private: the anchor owner alone) or `shared`. A creation must say which.
 - `setRole` grants a role or changes one. In a Private space it answers `notShared` for anyone but the
   anchor owner, readers included. It never makes the space Shared.
 - `convertSpaceToShared` makes a Private space Shared, for good. It adds nobody, and closes the
@@ -120,7 +164,8 @@ Errors are `{ error }` with a status:
 
 | `error` | Status | Meaning |
 |---|---|---|
-| `forbidden` | 403 | anything ungranted — bad token, no membership, deleted space, absent space — always the identical body |
+| `forbidden` | 403 | anything ungranted — wrong token, no membership, deleted space, absent space — always the identical body |
+| `auth-required` | 401 | the token is missing, expired or signed with an unknown key: get a new one and ask once more |
 | `conflict` | 409 | a `basedOn` was stale and `paths` names them; a `retryKey` or `createKey` was used for something else; or a `revision` was stale. Nothing was written |
 | `boundExceeded` | 413 | a commit over `COMMIT_BOUND` or `MOVES_BOUND`; nothing was written |
 | `invalid` | 400 | a granted caller sent a malformed request |
@@ -131,7 +176,7 @@ Errors are `{ error }` with a status:
 | `commentsOff` | 403 | the owner does not let this member comment; `who` is the setting |
 | `quotaExceeded` | 429 | a new message, channel or change is over the limit named by `limit`; `retryAfter` (seconds) when waiting helps |
 | `audienceChanged` | 409 | somebody can read the channel whom the sender was not shown; nothing was stored |
-| `unavailable` | 503 | this part of channels is switched off; `retryAfter` (seconds) |
+| `unavailable` | 503 | the token can't be checked now, or this part of channels is switched off; `retryAfter` (seconds) |
 
 Authority is decided before the body is looked at, so a caller without the grant gets `forbidden`
 whether or not the request was well-formed.
@@ -180,8 +225,8 @@ first comment creates. Every member reads it and writes to it, readers included.
 document. Its messages are stored, read and removed as comments are, with the same verbs.
 
 - **Only ordinary Shared spaces have channels.** Trusted provisioning records contact or proposal
-  purpose at creation. The mark survives acceptance and membership changes. Public `create` accepts
-  only `kind`. Migration 0006 treats spaces predating special-purpose provisioning as ordinary.
+  purpose at creation. The mark survives acceptance and membership changes. A creation accepts
+  only `kind` and `opId`. Migration 0006 treats spaces predating special-purpose provisioning as ordinary.
 - **What a member may do** is their strongest grant (their own, or the one to everyone), lowered by a
   restriction on them, and nothing while they decline the channel. The anchor owner reads every
   channel, and nobody restricts them; to write they need a grant. A co-owner gets nothing for being
@@ -224,7 +269,9 @@ document. Its messages are stored, read and removed as comments are, with the sa
 ← delta { seq, changes: [{ path, op, rev }], opId? }      one per committed changeset, in order
 ← access { role, seq }   then close 4409        the socket's uid changed role: reconnect and resume
 ← revoked                then close 4410        the uid lost access, or the space was deleted
-← forbidden              then close 4403        the hello was refused, for any reason
+← forbidden              then close 4403        the hello was refused
+← auth-required          then close 4411        a new token is needed: reconnect with one
+← unavailable { retryAfter }   then close 4503  the token can't be checked now: reconnect after so many seconds
 → ping   ← heartbeat
           close 4401                            the socket's token reached its exp: refresh and resume
 ```
@@ -240,14 +287,24 @@ document. Its messages are stored, read and removed as comments are, with the sa
 - **Fail closed.** The holder treats a feed with no frame for 60 s as revoked; the reference
   client does this (`revoked('channel-lost')`). The service answers each `ping` with a
   `heartbeat`, on Cloudflare without waking the object.
-- **A socket has ten seconds** to send an accepted hello.
+- **A socket has ten seconds** to send a hello. Once it has, the check's own limit of five seconds
+  counts instead, so a late hello still gets its answer. A second hello is a protocol error.
 
 ## How it holds together
 
 - **The core is synchronous.** `Store` is synchronous on both hosts, so every verb is one
   transaction and one turn: the commit, its delta to every socket, and — for a membership change
-  — the push and the close. The only `await` in the core is the token's signature check, and
-  nothing is decided before it.
+  — the push and the close. A call waits only for the check of its token and for the store of used tokens,
+  and what it does afterwards looks at everything again.
+- **Every object checks the token itself.** Any Worker on the account can bind and call it, so a header
+  that says who the caller is proves nothing, and there is none. An object takes only tokens of the
+  tenant in its own name, and a user's only those of that user.
+- **Creation takes two objects.** The user's mints the id and stores it with the answer in one
+  transaction. Then it calls the space's, with the caller's token and a MAC over the id, which proves
+  that this service minted it. The space's object accepts the same creation twice. On Node both objects
+  are in one process, and there is no MAC.
+- **An id without a space leaves nothing behind.** Its object refuses every caller like a stranger and
+  writes nothing, no schema either, until a creation comes.
 - **The space's database is the only authority.** Every check that grants anything reads the
   space's own tables in the turn that acts on it.
 - **The schema is the second gate.** Triggers make the states the core must never produce
@@ -271,21 +328,27 @@ are signed by a real signer with a key made for the run.
 | S-SS-4 | `S-SS-4.cas.test.ts` | A stale `basedOn` is `conflict`. A commit with one stale entry applies nothing and logs nothing. A commit of `COMMIT_BOUND + 1` is `boundExceeded`. Malformed writes are refused whole. |
 | S-SS-5 | `S-SS-5.rename.test.ts` | `commit [delete old, put new]` is one delta; observers arriving during it see the old path or the new one, never both or neither. |
 | S-SS-6 | `S-SS-6.kind.test.ts` | A space is created Private or Shared. A Private one admits nobody else, a reader included. Only the anchor owner converts it, which closes every session and adds nobody, and it stays Shared when everybody has left. Raw statements that would admit somebody, go back to Private or replace the space's row fail on the schema's triggers. |
-| S-SS-7 | `S-SS-7.token.test.ts` | An expired token, a wrong audience, a foreign key, a missing `exp` and a non-member all get the identical `forbidden`. A socket closes at its token's `exp` on the fake clock. |
+| S-SS-7 | `S-SS-7.token.test.ts` | A wrong audience, issuer or tenant, a forged signature, a missing `exp` and a non-member all get the identical `forbidden`; a missing or expired token and an unknown key get `auth-required`. Both are the same for an id that names no space. A socket closes at its token's `exp` on the fake clock. |
 | S-SS-8 | `S-SS-8.echo.test.ts` | A delta carries its writer's `opId`, live and replayed. |
 | S-SS-9 | `S-SS-9.comments.test.ts` | Concurrent comments take contiguous positions in one room. A retry gets the first receipt; other content is a `conflict`. A mark whose id does not match is `gone`. A later member reads the whole history; a removed one gets the `forbidden` of a space that never was. |
 | S-SS-10 | `S-SS-10.moderation.test.ts` | A removal leaves no text in any table and reaches readers who are past it. Only the sender with the right key, or the anchor owner, removes. One member at a limit stops nobody else; a full space still allows everything but new comments. Only the anchor owner sets who may comment. |
 | S-SS-11 | `S-SS-11.moves.test.ts` | Comments survive a save that deletes and creates. They follow a declared move of a document or a folder, in one commit or several; one that stops halfway loses none and can be finished. Arriving where there are comments archives those. A stale commit moves nothing. |
-| S-SS-12 | `S-SS-12.bots.test.ts` | A bot can do nothing as itself. A run token is refused like a stranger. A token that also names an agent or a run is its `sub`, so two instances for one person are one sender. A removed member stays refused after a restart; its unspent token works again if it is let back in. |
+| S-SS-12 | `S-SS-12.bots.test.ts` | A bot can do nothing as itself. A run token is refused like a stranger, and so is a token that says anything of an agent or a run. Two instances with one person's token are one sender. A removed member stays refused after a restart; its unspent token works again if it is let back in. |
 | S-SS-13 | `S-SS-13.channels.test.ts` | A new channel is its creator's and the anchor owner's; everybody else sees a name and gets the `forbidden` of a channel there is none of. One key makes one channel, also at once and after a rename. A change is for all it names or nobody. A restriction and a person's own no outlive leaving and coming back; a grant does not. Only what gives is limited or switched off. |
 | S-SS-14 | `S-SS-14.channel-sends.test.ts` | A message for the readers there were is not stored for more until it is sent again with the new audience; one stored before gets its receipt. One key is one message across comments and channels. At a limit, or switched off, everything but new messages goes on. The anchor owner finds and removes archived comments. |
 | S-SS-15 | `S-SS-15.channel-boundaries.test.ts` | Permanent purpose marks block channel access after a join. Invalid identities, wire bytes, extra fields and cross-form receipts fail. Creation has its own rate. Readers see both revisions. |
+| S-SS-16 | `S-SS-16.identity.test.ts` | A command line's token is `forbidden` once its session has ended. When identity can't be asked, the answer is `unavailable` for every id, within five seconds, also for a hello that came just before the deadline. The drill's key opens nothing where the issuer is not staging's. |
 
-Unit tests: `protocol.test.ts` and `session.test.ts` (which sockets a frame reaches; both hosts), `client.test.ts` (the client's comment and channel calls and what it passes on from an error), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
-echo), `queue.test.ts` (per-space queues), `hosts.test.ts` (no scenario runs on one host only),
+| S-SS-17 | `S-SS-17.create.test.ts` | The service mints the id and refuses one that is sent. The same request, at once, after a restart or after a creation that stopped halfway, gets one space and takes one place. A refused one stores nothing. |
+| S-SS-18 | `S-SS-18.absent.test.ts` | Every verb and hello, with every kind of token, answers at an id without a space as it does a stranger, byte for byte, and leaves no table, file or alarm. A header about the caller is worth nothing. |
+| S-SS-19 | `S-SS-19.once.test.ts` | A CI token works once in the whole service, also after a restart and when it is used twice at once. A `forbidden` leaves it usable. A stranger never hears that the store of used tokens is down. A member who is removed while the token is noted is refused. |
+
+Unit tests: `objects.test.ts` (Workers runtime only: the Durable Objects called directly, without a token, with forged headers and without the MAC; after hibernation), `protocol.test.ts` and `session.test.ts` (which sockets a frame reaches; both hosts), `client.test.ts` (the client's comment and channel calls and what it passes on from an error), `restore.test.ts` (a database file put back twice; old marks are `gone`), `migrations.test.ts` (a space older than the code), `feedClient.test.ts` (the 60 s watchdog, resume,
+echo), `queue.test.ts` (each object's queue), `hosts.test.ts` (no scenario runs on one host only),
 and the drill's: `report.test.ts` (the scenario run against the local host with 200 writes, then
-summarized), `mint.test.ts`, `stagingUrl.test.ts`, `costProbe.test.ts`; and `localHost.test.ts` (an absent space is indistinguishable on the feed,
-case-safe file names, databases open only while in use).
+summarized), `mint.test.ts`, `stagingUrl.test.ts`, `trust.test.ts` (which keys each configuration in
+`wrangler.toml` trusts: the drill's under staging's only), `costProbe.test.ts`; and `localHost.test.ts` (an absent space is indistinguishable on the feed,
+case-safe file names, databases open only while in use, used tokens).
 
 ## The drill
 
@@ -294,7 +357,7 @@ mounted space, one feed per member, 200 writes at a steady rate, a role downgrad
 a 60-second channel loss — over a real network, against a real host.
 
 ```
-npm run drill -- --target <url> --key-file <private-key.pem> --members <n> [--writes 200] [--interval-ms 50] [--audience <aud>]
+npm run drill -- --target <url> --key-file <private-key.pem> --members <n> [--writes 200] [--interval-ms 50] [--audience <aud>] [--issuer <iss>]
 ```
 
 It prints one `DrillReport` as JSON on stdout:
@@ -317,15 +380,15 @@ says so; that feed's own watchdog is what ends it. The leg takes the full 60 sec
 run takes a little over a minute.
 
 **The key.** `--key-file` is the PKCS#8 PEM of an ES256 private key whose public half the target
-trusts. The drill signs its tokens with it (`sub` `drill:<n>`, ten minutes) and never prints,
-logs or reports it.
+trusts. The drill signs its tokens with it (`sub` `drill:<n>`, ten minutes, in the name of staging's
+issuer) and never prints, logs or reports it.
 
 To drill a Node host on your machine:
 
 ```
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out drill.pem
 openssl pkey -in drill.pem -pubout -out drill.pub.pem
-npm start -- --data-dir ./data --public-key-file drill.pub.pem --audience space-service-staging --port 8787 &
+npm start -- --data-dir ./data --public-key-file drill.pub.pem --audience space-service --port 8787 &
 npm run drill -- --target http://127.0.0.1:8787 --key-file drill.pem --members 3
 ```
 
@@ -335,7 +398,25 @@ npm run drill -- --target http://127.0.0.1:8787 --key-file drill.pem --members 3
   audience; `scripts/staging-url.mjs` reads them from there. There is no production environment.
 - `.github/workflows/deploy-staging.yml` — on push to `main`, after the suite: `wrangler deploy
   --env staging`, then sets the Worker secret `TOKEN_PUBLIC_KEY_PEM` from `DRILL_PUBLIC_KEY_PEM`.
-  Staging trusts that key and no other.
+  Staging trusts that key beside identity's. A Worker whose `TOKEN_ISSUER` is not staging's ignores
+  it, even if somebody sets the secret there (`src/cloudflare/trust.ts`).
+- **Identity on staging is not bound yet**, because a binding to a Worker that doesn't exist fails the
+  deploy. Until then only the drill's tokens work there, and any other is `unavailable`. Once
+  identity's Worker is deployed, add its binding and the keys of its answers to `wrangler.toml` and to
+  `bindings.allow.json`, and set the secret `SERVICE_SIGNING_KEY`, this service's own private JWK,
+  whose public half identity pins:
+
+  ```toml
+  [[env.staging.services]]
+  binding = "IDENTITY"
+  service = "identity-staging"
+  entrypoint = "Internal"
+  ```
+
+  `IDENTITY_SERVICE_KEYS` in `[env.staging.vars]` is a JSON array of public JWKs.
+- **`SPACE_SERVICE_CALL_KEY`** is a secret that no workflow sets: 32 random bytes, base64url without
+  padding, for the MAC between the Worker's own objects. Without it nobody can create a space, and the
+  drill fails at its first step with `unavailable`.
 - `.github/workflows/drill.yml` — on demand: starts the Node host on the runner, drills it,
   drills the staging Worker, reads the staging run's cost, uploads `drill-report.json`
   (`{ local, staging, cost }`) and writes a summary table.
@@ -357,18 +438,24 @@ rediscovered.
   the change.
 - **The `Sockets` port is per socket**, not per uid (`list()` of sockets with `get`/`set`/`send`/
   `close`): a hello is answered on one socket, before that socket has a uid.
-- **The Worker verifies the token for verbs; the object verifies it for the feed.** A browser
-  cannot put a header on a WebSocket, so the token arrives in the `hello` frame, as the spec's
-  protocol has it. The same verifier runs in both places. One consequence: a feed upgrade
-  instantiates the space's object before any token is seen.
+- **The Worker verifies a verb's token before an object is started, and the object verifies it again.** A
+  browser cannot put a header on a WebSocket, so a feed's token arrives in the `hello` frame, as the spec's
+  protocol has it, and only the object sees it. One consequence: a feed upgrade instantiates the
+  space's object before any token is seen.
+- **Whether a caller with a CI token is admitted is found out by trying.** The verb runs in a transaction
+  that is always undone and tells no socket. What a verb looks at before it refuses differs from verb to
+  verb, and a second copy of it could drift.
+- **A silent socket at an id without a space waits on a timer, not on the alarm.** An alarm is a write.
+  The timer keeps the object awake for the ten seconds that such a socket has.
+- **A used token has an object of its own**, not a row in a shared one: no call waits for another's, and
+  its alarm deletes it all.
 - **Snapshots are chunked** (`more`), so one frame never has to hold a whole space.
 - **`rev` is the commit's `seq`.** It is monotonic per path, as required, and also unique across
   a delete and re-create, which a per-file counter is not.
 - **Authority changes do not take a `seq`.** `seq` counts file changesets; `access` carries the
   `seq` the socket had been sent up to.
 - **Retention is a count** (`FEED_RETENTION`). The spec's age bound waits for the measured numbers.
-- **On the Node host, a space has no database until it is created**, so probing ids creates no
-  files.
+- **On the Node host, an object's file is made by its first write**, so probing ids creates no files.
 - **A space's database is open only while in use** on the Node host: it closes when no socket is
   on it and reopens on the next request, so the process does not accumulate open files.
 - **File names are case-safe.** Space ids differ by case; on the Node host each capital is

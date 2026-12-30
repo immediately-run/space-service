@@ -2,7 +2,7 @@
 // R-STORE-2, R-STORE-3): what goes over the sessions of session.ts for a mounted space.
 // Everything here is synchronous, so a commit and its delta, or a membership change and its
 // `access`/`revoked` push and close, are one turn.
-import type { Claims } from './auth';
+import type { Caller } from './auth';
 import { deltasSince, head, snapshotPages, type StoredDoc } from './files';
 import type { Ports, Socket } from './ports';
 import { CLOSE, REVOKED_FRAME, accessFrame, deltaFrame, snapshotFrame, type DeltaChange, type Role } from './protocol';
@@ -13,7 +13,7 @@ import { close, end, endAll, push, reschedule, send } from './session';
  * delta after `sinceSeq` exactly once and in order — or, with no `sinceSeq` or one the log no
  * longer reaches, a snapshot.
  */
-export function admit(ports: Ports, socket: Socket, claims: Claims, role: Role, sinceSeq: number | undefined): void {
+export function admit(ports: Ports, socket: Socket, claims: Caller, role: Role, sinceSeq: number | undefined): void {
   const { store } = ports;
   socket.set({ uid: claims.uid, role, exp: claims.exp });
   const seq = head(store);

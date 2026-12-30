@@ -6,10 +6,12 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, inject, it } from 'vitest';
-import { feedPath } from '../../src/core/http';
+import { feedPath, SPACES_PATH } from '../../src/core/http';
+import { objectName, TENANT } from '../../src/core/names';
 import { CLOSE, FORBIDDEN_FRAME, HEARTBEAT_FRAME, HELLO_TIMEOUT_MS, helloFrame } from '../../src/core/protocol';
 import { LocalHost, spaceFile } from '../../src/local/host';
 import { serve } from '../../src/local/server';
+import { UsedTokens } from '../../src/local/usedTokens';
 import { mint } from '../lib/harness';
 
 const config = inject('localConfig');
@@ -30,6 +32,10 @@ async function start(dataDir: string) {
     const res = await fetch(`http://127.0.0.1:${port}/v1/spaces/${spaceId}/${name}`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
     return { status: res.status, body: await res.json() };
   };
+  const create = async (token: string, body: unknown = { kind: 'shared', opId: 'a' }) => {
+    const res = await fetch(`http://127.0.0.1:${port}${SPACES_PATH}`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+    return { status: res.status, body: (await res.json()) as { spaceId: string } };
+  };
   /** Open a feed socket, send `frames`, and report everything until `ms` have passed. */
   const probe = (spaceId: string, frames: string[], ms: number) =>
     new Promise<{ got: string[]; close: [number, string] | null }>((done) => {
@@ -44,16 +50,16 @@ async function start(dataDir: string) {
         done({ got, close });
       }, ms);
     });
-  return { host, port, verb, probe };
+  return { host, port, verb, create, probe };
 }
 
 it('a feed socket cannot tell a space that does not exist from one it may not enter', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'space-service-'));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
-  const { verb, probe } = await start(dir);
+  const { create, probe } = await start(dir);
   const owner = await mint('user:owner');
   const stranger = await mint('user:stranger');
-  expect((await verb('real', 'create', owner, { kind: 'shared' })).status).toBe(200);
+  const real = (await create(owner)).body.spaceId;
 
   const cases: Record<string, string[]> = {
     'a ping that is not the canonical bytes': ['{"type":"ping","x":1}'],
@@ -64,7 +70,7 @@ it('a feed socket cannot tell a space that does not exist from one it may not en
     'a ping, then a hello': ['{"type":"ping"}', helloFrame(stranger)],
   };
   for (const [name, frames] of Object.entries(cases)) {
-    expect(await probe('absent', frames, 300), name).toEqual(await probe('real', frames, 300));
+    expect(await probe('absent', frames, 300), name).toEqual(await probe(real, frames, 300));
   }
   // The answers themselves: a heartbeat for a ping, the one refusal for everything else.
   expect(await probe('absent', ['{"type":"ping","x":1}'], 300)).toEqual({ got: [HEARTBEAT_FRAME], close: null });
@@ -76,9 +82,9 @@ it('a feed socket cannot tell a space that does not exist from one it may not en
 it('silence is closed at the same deadline, with no frame, whether or not the space exists', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'space-service-'));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
-  const { verb, probe } = await start(dir);
-  expect((await verb('real', 'create', await mint('user:owner'), { kind: 'shared' })).status).toBe(200);
-  const [absent, real] = await Promise.all([probe('absent', [], HELLO_TIMEOUT_MS + 1500), probe('real', [], HELLO_TIMEOUT_MS + 1500)]);
+  const { create, probe } = await start(dir);
+  const { spaceId } = (await create(await mint('user:owner'))).body;
+  const [absent, real] = await Promise.all([probe('absent', [], HELLO_TIMEOUT_MS + 1500), probe(spaceId, [], HELLO_TIMEOUT_MS + 1500)]);
   expect(absent).toEqual({ got: [], close: [CLOSE.forbidden.code, CLOSE.forbidden.reason] });
   expect(real).toEqual(absent);
 }, 20_000);
@@ -88,26 +94,29 @@ it('ids that differ only by case are different spaces in different files', async
   expect(spaceFile('ABC')).toBe('_a_b_c.sqlite');
   expect(spaceFile('a_b')).toBe('a__b.sqlite');
   expect(spaceFile('_a')).not.toBe(spaceFile('A'));
-  const names = ['abc', 'ABC', 'aBc', 'a_bc', '_abc', 'A_bc', '__', '_', 'ab_C'].map((id) => spaceFile(id).toLowerCase());
+  // A file name has no colon, which some file systems don't take, and no tenant reaches into another.
+  expect(spaceFile('public:abc')).toBe('public_.abc.sqlite');
+  const names = ['abc', 'ABC', 'aBc', 'a_bc', '_abc', 'A_bc', '__', '_', 'ab_C', 'a:bc', 'ab:c', 'a:_bc', 'a_:bc'].map((id) => spaceFile(id).toLowerCase());
   expect(new Set(names).size).toBe(names.length);
 
   const dir = mkdtempSync(join(tmpdir(), 'space-service-'));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
-  const { verb } = await start(dir);
+  const { host, verb } = await start(dir);
   const one = await mint('user:one');
   const two = await mint('user:two');
-  expect((await verb('Space', 'create', one, { kind: 'shared' })).status).toBe(200);
-  expect((await verb('space', 'create', two, { kind: 'shared' })).status).toBe(200);
+  for (const [id, token] of [['Space', one], ['space', two]]) {
+    expect(await host.core(objectName(TENANT, id)).create(token, 'shared')).toMatchObject({ status: 200 });
+  }
   await verb('Space', 'put', one, { path: '/a', data: 'one' });
   expect((await verb('space', 'read', two, { path: '/a' })).status).toBe(404);
   expect((await verb('Space', 'read', two, { path: '/a' })).status).toBe(403);
 });
 
-it('a create without a kind makes no database', async () => {
+it('a creation that is refused makes no database', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'space-service-'));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
-  const { verb } = await start(dir);
-  expect(await verb('none', 'create', await mint('user:owner'))).toEqual({ status: 400, body: { error: 'invalid' } });
+  const { create } = await start(dir);
+  expect(await create(await mint('user:owner'), { opId: 'a' })).toEqual({ status: 400, body: { error: 'invalid' } });
   expect(readdirSync(dir)).toEqual([]);
 });
 
@@ -116,13 +125,30 @@ it("a space's database is open only while in use, and survives a restart of the 
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const owner = await mint('user:owner');
   const first = await start(dir);
-  expect((await first.verb('kept', 'create', owner, { kind: 'shared' })).status).toBe(200);
-  expect((await first.verb('kept', 'put', owner, { path: '/a', data: { n: 1 } })).body).toEqual({ seq: 1, rev: 1 });
+  const kept = (await first.create(owner)).body.spaceId;
+  expect((await first.verb(kept, 'put', owner, { path: '/a', data: { n: 1 } })).body).toEqual({ seq: 1, rev: 1 });
 
   // No socket is on the space, so the first host holds no lock on its file: a second host on
   // the same directory can serve it, and sees what was written.
   const second = await start(dir);
-  expect((await second.verb('kept', 'read', owner, { path: '/a' })).body).toEqual({ data: { n: 1 }, rev: 1 });
-  expect((await second.verb('kept', 'put', owner, { path: '/a', data: { n: 2 }, basedOn: 1 })).body).toEqual({ seq: 2, rev: 2 });
-  expect((await first.verb('kept', 'read', owner, { path: '/a' })).body).toEqual({ data: { n: 2 }, rev: 2 });
+  expect((await second.verb(kept, 'read', owner, { path: '/a' })).body).toEqual({ data: { n: 1 }, rev: 1 });
+  expect((await second.verb(kept, 'put', owner, { path: '/a', data: { n: 2 }, basedOn: 1 })).body).toEqual({ seq: 2, rev: 2 });
+  expect((await first.verb(kept, 'read', owner, { path: '/a' })).body).toEqual({ data: { n: 2 }, rev: 2 });
+});
+
+it('used tokens share one file, made by the first of them, and each is forgotten once it has expired', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'space-service-'));
+  const file = join(dir, 'used-tokens.sqlite');
+  let now = 1000;
+  const [one, two] = [1, 2].map(() => new UsedTokens(file, { now: () => now }));
+  cleanup.push(() => {
+    one.close();
+    two.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  expect(readdirSync(dir)).toEqual([]);
+  expect([await one.use('a', 2000), await one.use('a', 2000), await two.use('a', 2000), await two.use('b', 3000)]).toEqual([true, false, false, true]);
+  now = 2000;
+  // Whoever checks tokens has long refused this one by its own expiry.
+  expect([await one.use('a', 4000), await one.use('b', 3000)]).toEqual([true, false]);
 });

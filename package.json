@@ -19,7 +19,7 @@
     "drill": "node scripts/run-ts.mjs scripts/drill.ts"
   },
   "dependencies": {
-    "jose": "^6.2.12",
+    "@immediately-run/edge-auth": "file:vendor/immediately-run-edge-auth-0.1.0.tgz",
     "ws": "^8.23.0"
   },
   "devDependencies": {
@@ -28,6 +28,7 @@
     "@types/node": "^22.20.5",
     "@types/ws": "^8.18.2",
     "esbuild": "0.28.2",
+    "jose": "^6.2.12",
     "smol-toml": "^1.9.1",
     "typescript": "^5.9.3",
     "vitest": "4.1.11",

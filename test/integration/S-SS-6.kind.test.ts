@@ -3,7 +3,7 @@
 // Shared, and nothing makes it Private again. The schema's triggers hold the same rules (P10).
 import { expect, it } from 'vitest';
 import { CLOSE, FRAME } from '../../src/core/protocol';
-import { api, connect, hello, mint, newPrivateSpace, newSpace, newSpaceId } from '../lib/harness';
+import { api, connect, create, hello, mint, newPrivateSpace, newSpace } from '../lib/harness';
 import { withCore } from '#host';
 
 /** A raw statement through the Store, as a bug in the core would issue it. */
@@ -22,19 +22,18 @@ const OWNER_ONLY = [{ uid: 'user:owner', role: 'owner' }];
 it('S-SS-6: a space is created with an explicit kind, and a request without one makes nothing', async () => {
   const owner = await mint('user:owner');
   for (const kind of ['personal', 'shared']) {
-    const spaceId = newSpaceId();
-    expect((await api(spaceId, owner, 'create', { kind })).body).toEqual({ seq: 0 });
+    const { spaceId, seq } = (await create(owner, { kind, opId: kind })).body;
+    expect(seq).toBe(0);
     expect(await about(spaceId, owner)).toEqual({ members: OWNER_ONLY, kind });
   }
-  const spaceId = newSpaceId();
-  for (const body of [{}, { kind: 'private' }, { kind: null }, { kind: 'toString' }, { kind: ['shared'] }]) {
-    const res = await api(spaceId, owner, 'create', body);
+  for (const kind of [{}, { kind: 'private' }, { kind: null }, { kind: 'toString' }, { kind: ['shared'] }]) {
+    const body = { opId: 'a', ...kind };
+    const res = await create(owner, body);
     expect([res.status, res.body], JSON.stringify(body)).toEqual([400, { error: 'invalid' }]);
   }
-  expect((await api(spaceId, owner, 'members')).status).toBe(403);
-  // The id is still free, and once it is taken a second create changes nothing.
-  expect((await api(spaceId, owner, 'create', { kind: 'shared' })).status).toBe(200);
-  expect((await api(spaceId, owner, 'create', { kind: 'personal' })).status).toBe(403);
+  // A second creation of the same space changes nothing.
+  const { spaceId } = (await create(owner, { kind: 'shared', opId: 'a' })).body;
+  await withCore(spaceId, (core) => core.create(owner, 'personal'));
   expect((await about(spaceId, owner)).kind).toBe('shared');
 });
 

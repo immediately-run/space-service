@@ -1,33 +1,47 @@
-// worker.ts — the Worker (STORE_PORTABILITY_SPEC §5.5.1): it verifies the token and routes to the
-// space's Durable Object, named by the opaque space id. A request with no valid token never
-// reaches an object.
+// worker.ts — the Worker (STORE_PORTABILITY_SPEC §5.5.1): it checks the token and routes to the space's
+// Durable Object, or for a creation to the user's, named by the token's tenant and the id. A verb with
+// no valid token never reaches an object.
 //
-// The feed is the one exception to "verifies first": a browser cannot put a header on a
-// WebSocket, so the token arrives in the socket's first frame (§5.5.3 `hello`) and the object
-// verifies it there, with the same verifier.
-import { verifyToken } from '../core/auth';
-import { bearer, forbidden, notRouted, route } from '../core/http';
+// The object checks the token again, because it can't know who calls it. So the Worker passes the
+// request on as it came and says nothing of its own about the caller.
+//
+// The feed is the one exception to "checks first": a browser cannot put a header on a WebSocket, so
+// the token arrives in the socket's first frame (§5.5.3 `hello`), at the object.
+import { refusal, tokenCheck, type CheckToken } from '../core/auth';
+import { bearer, notRouted, respond, route, serviceTokens } from '../core/http';
+import { objectName, TENANT } from '../core/names';
+import { serviceCheck, type ServiceCheck } from '../core/service';
 import { systemClock } from './clock';
-import { EXP_HEADER, UID_HEADER } from './space';
+import { isolateTrust } from './trust';
 
 export { Space } from './space';
+export { UsedTokens } from './usedTokens';
+export { User } from './user';
+
+let check: CheckToken | undefined;
+const checking = (env: Env) => ({ config: env, trust: isolateTrust(env), clock: systemClock, tenant: TENANT });
+const checkToken = (env: Env): CheckToken => (check ??= tokenCheck(checking(env)));
+let service: ServiceCheck | undefined;
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const r = route(req.method, req.url);
     if (!r) return notRouted();
-    const space = env.SPACE.get(env.SPACE.idFromName(r.spaceId));
+    const space = (tenant: string, spaceId: string) => env.SPACE.get(env.SPACE.idFromName(objectName(tenant, spaceId)));
     if ('feed' in r) {
       if (req.headers.get('upgrade')?.toLowerCase() !== 'websocket') return notRouted();
-      return space.fetch(req);
+      return space(TENANT, r.spaceId).fetch(req);
     }
-    const claims = await verifyToken(bearer(req), env, systemClock.now());
-    if (!claims) return forbidden();
-    // The object trusts these two headers, so whatever the client sent under them is replaced.
-    const headers = new Headers(req.headers);
-    headers.delete('authorization');
-    headers.set(UID_HEADER, encodeURIComponent(claims.uid));
-    headers.set(EXP_HEADER, String(claims.exp));
-    return space.fetch(new Request(req, { headers }));
+    const user = (tenant: string, uid: string) => env.USER.get(env.USER.idFromName(objectName(tenant, uid)));
+    if ('act' in r) {
+      const id = 'uid' in r ? r.uid : r.spaceId;
+      const checked = await (service ??= serviceCheck(checking(env))).tokens(id, { act: r.act, ...serviceTokens(req) });
+      if (!checked.ok) return respond(refusal(checked));
+      return ('uid' in r ? user(TENANT, id) : space(TENANT, id)).fetch(req);
+    }
+    const checked = await checkToken(env)(bearer(req));
+    if (!checked.ok) return respond(refusal(checked));
+    const { tenant, uid } = checked.claims;
+    return 'create' in r ? user(tenant, uid).fetch(req) : space(tenant, r.spaceId).fetch(req);
   },
 } satisfies ExportedHandler<Env>;

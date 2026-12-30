@@ -29,5 +29,6 @@
     "test/integration",
     "test/unit",
     "vitest.config.ts"
-  ]
+  ],
+  "exclude": ["test/unit/objects.test.ts"]
 }

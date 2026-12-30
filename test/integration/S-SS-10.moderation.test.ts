@@ -3,7 +3,7 @@
 // G-MB-7).
 import { expect, it } from 'vitest';
 import { MAX_MESSAGE_BYTES, RATE_WINDOW_MS, ROOM_LIMITS, type RoomLimits, type RoomMessage } from '../../src/core/protocol';
-import { api, newPrivateSpace, newSpace, setClock } from '../lib/harness';
+import { api, mint, newPrivateSpace, newSpace, setClock } from '../lib/harness';
 import { withCore } from '#host';
 
 const DOC = '/doc';
@@ -273,8 +273,10 @@ it('S-SS-10: a room at its own limit still allows removals, and then a new comme
 });
 
 it('S-SS-10: one member’s sends are bounded in time, retries included', async () => {
-  const { spaceId, r, r2, send } = await commented({ senderRate: 3 });
+  const { spaceId, r2, send } = await commented({ senderRate: 3 });
   const start = Date.now();
+  // Minted a while ago, or the clock that is set back below would find it to be from the future.
+  const r = await mint('user:r', { expiresIn: 480, claims: { iat: Math.floor(start / 1000) - 90 } });
   await setClock(spaceId, start);
   for (const key of ['a', 'a', 'b']) expect((await send(r, key)).status).toBe(200);
   await setClock(spaceId, start + 10_500);
