@@ -11,7 +11,7 @@ Both run the same runtime-neutral core, unmodified, and **the same conformance s
 both on every change**. That is the condition the design rests on: it is what keeps the hosted
 runtime from becoming a lock-in.
 
-The design is `STORE_PORTABILITY_SPEC` §5.5 in `immediately-run/docs`. This repository is the
+The design is [STORE_PORTABILITY_SPEC](https://github.com/immediately-run/specifications/blob/main/content/specs/STORE_PORTABILITY_SPEC.mdx) §5.5. This repository is the
 first slice of it (roadmap items R3-1282 and R3-1283): files with the `rev` compare-and-set and the atomic
 commit, roles, Private and Shared spaces, the soft-delete tombstone, the `seq` change feed with
 resume, the revocation push, and token verification. Invitations, quotas, blobs, the per-user
